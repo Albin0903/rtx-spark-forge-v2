@@ -1,0 +1,34 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "swift-qwen4-basalt/Swift-Qwen4-35B-A3B-NVFP4.basalt",
+      "alias": "Qwen4-35B-A3B",
+      "gpu": "0",
+      "max-context": 131072,
+      "kv": "int8",
+      "max-running": 16,
+      "drafter": "dflash2",
+      "spec": 8,
+      "ple-io": "ram",
+      "prefill": 8192,
+      "prefill-cpu-share": 0.0,
+      "vram-reserve-mib": 700,
+      "ram-reserve-mib": 4096,
+      "prompt-cache": 32,
+      "checkpoint-pool-mib": 4096,
+      "conversation-cache-mib": 16384,
+      "conversation-cache-slots": 16,
+      "conversation-cache-min-free-mib": 4096,
+      "conversation-cache-disk-mib": 16384,
+      "conversation-cache-dir": "",
+      "reasoning-budget-tokens": 2048
+    }
+  ],
+  "server": {
+    "host": "127.0.0.1",
+    "port": 9950,
+    "force-call-on-reopen": true,
+    "totals-file": "none"
+  }
+}

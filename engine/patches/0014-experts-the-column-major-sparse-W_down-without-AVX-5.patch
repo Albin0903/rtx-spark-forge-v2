@@ -1,0 +1,217 @@
+From 454bad2140e710c0d4398793c90f72d002001499 Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:20:56 +0100
+Subject: [PATCH 14/15] experts: the column-major sparse W_down without AVX-512
+ when every expert is on the card
+
+The column-major layout was only made in RAM, for CPUs with AVX-512, so an ARM64 machine with unified memory never ran
+native_down_colmajor_sparse although no expert is computed on its CPU. When every expert is at home on the card the card now
+permutes its own down matrices once at load (29 layers x 512 experts in 0.56 s, no memory kept). RTX Spark N1X, Mistral 5
+Nano: the down products go from 386 to 107 us a layer with four clients.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ include/basalt/core/expert_tier.hpp           |  5 ++-
+ include/basalt/kernels/iq_kernels.hpp         |  3 ++
+ src/core/expert_tier_ram.cpp                  | 38 ++++++++++++++++---
+ src/kernels/cuda/iq_kernels.cu                | 14 +++++++
+ src/kernels/cuda/mxfp4_down_sparse.cuh        | 20 ++++++++++
+ .../kernels/native_expert_parity_gateless.cpp | 13 +++++++
+ 6 files changed, 85 insertions(+), 8 deletions(-)
+
+diff --git a/include/basalt/core/expert_tier.hpp b/include/basalt/core/expert_tier.hpp
+index 6a6620a00..6e19f5caa 100644
+--- a/include/basalt/core/expert_tier.hpp
++++ b/include/basalt/core/expert_tier.hpp
+@@ -147,7 +147,8 @@ struct ExpertTierSpec {
+     int route_tail_skip = 0;
+     float route_prior = 0.0f;
+     /// Permute gateless MXFP4 down matrices column-major once in RAM before seeding card copies so CPU sparse down,
+-    /// GPU sparse down, and prefill W4A8 share one layout when every expert fits in RAM with AVX-512 available.
++    /// GPU sparse down, and prefill W4A8 share one layout when every expert fits in RAM with AVX-512 available; on the card
++    /// itself when every expert is at home there.
+     bool sparse_down = false;
+ };
+ 
+@@ -721,7 +722,7 @@ private:
+     int route_tail_skip_ = 0;
+     float route_prior_ = 0.0f;
+     bool sparse_down_ = false;
+-    void init_sparse_down();
++    bool init_sparse_down(std::string& err);
+     bool open_route(std::string& err);
+     void open_fetch_scratch(bool after_reclaim = false);
+     void close_fetch_scratch();
+diff --git a/include/basalt/kernels/iq_kernels.hpp b/include/basalt/kernels/iq_kernels.hpp
+index 7884bcc90..7dfe422fc 100644
+--- a/include/basalt/kernels/iq_kernels.hpp
++++ b/include/basalt/kernels/iq_kernels.hpp
+@@ -75,6 +75,9 @@ struct NativeExpertLayout {
+     /// some entry's squared-ReLU value needs (n_embd a multiple of 64; not with the v1 or old kernels).
+     bool colmajor_down = false;
+ };
++/// Queues `n` experts' MXFP4 down matrices (`down`, device addresses) into the column-major layout, in place through
++/// `scratch` (one matrix: n_embd * n_ff / 32 * 17 bytes); n_embd a multiple of 64. The first CUDA error comes back as its text.
++const char* mxfp4_down_colmajor(uint8_t* const* down, int n, void* scratch, int64_t n_embd, int64_t n_ff, void* stream);
+ /// `L` (from native_expert_layout) as a gateless expert: n_ff up rows at the blob's start, then the down rows; h =
+ /// relu(cap tanh(u / cap))^2.
+ void native_expert_gateless(NativeExpertLayout& L, float cap);
+diff --git a/src/core/expert_tier_ram.cpp b/src/core/expert_tier_ram.cpp
+index 96514a038..3d3a90757 100644
+--- a/src/core/expert_tier_ram.cpp
++++ b/src/core/expert_tier_ram.cpp
+@@ -7,6 +7,7 @@
+ #include "basalt/ggml/ggml.h"
+ #include "basalt/kernels/cpu/expert_layout.hpp"
+ #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
++#include "basalt/kernels/iq_kernels.hpp"
+ #include "basalt/log.hpp"
+ #include "basalt/platform/file.hpp"
+ 
+@@ -192,7 +193,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
+ 
+ bool ExpertTier::attach(std::string& err) {
+     if (!land_ram(err)) return false;
+-    init_sparse_down();
++    if (!init_sparse_down(err)) return false;
+     if (homes_.main == 0 && !seed_copies(0, /*base_shares=*/true)) {
+         err = s_.name + ": failed to seed the VRAM expert tier";
+         return false;
+@@ -205,20 +206,44 @@ bool ExpertTier::attach(std::string& err) {
+ 
+ // Permute every RAM expert's MXFP4 down matrix column-major once before seeding card copies so CPU, GPU decode, and
+ // prompt staging share one layout with no per-transfer unpermute.
+-void ExpertTier::init_sparse_down() {
++// With every expert at home on the card (no RAM copy, so no CPU product), the card permutes its own.
++bool ExpertTier::init_sparse_down(std::string& err) {
+     namespace kc = kernels::cpu;
+-    if (!s_.sparse_down || !kc::cpu_avx512_ok() || n_layers_ <= 0) return;
+-    if (homes_.file > 0 || homes_.main > 0 || !peers_.empty() || any_per_expert() || cover_ != n_expert_) return;
+-    if (!kc::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff)) return;
++    const bool on_card = homes_.main == n_expert_;
++    if (!s_.sparse_down || n_layers_ <= 0 || !peers_.empty() || any_per_expert()) return true;
++    if (!on_card && (!kc::cpu_avx512_ok() || homes_.file > 0 || homes_.main > 0 || cover_ != n_expert_)) return true;
++    if (!kc::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff)) return true;
+     const size_t down_bytes = (size_t) s_.n_embd * (size_t) (s_.n_ff / 32) * 17u;
+     for (int l = 0; l < n_layers_; ++l) {
+         const kc::NativeFmt& f = fmt_[(size_t) l];
+         if (f.relu2_cap <= 0.f || f.up_type != GGML_TYPE_MXFP4 || f.d_type != GGML_TYPE_MXFP4 || f.tail != 0 ||
+             f.n_embd != s_.n_embd || f.n_ff != s_.n_ff || f.bytes != f.down_off + down_bytes ||
+             s_.layers[(size_t) l].blob_bytes != f.bytes)
+-            return;
++            return true;
+     }
+     const auto t0 = std::chrono::steady_clock::now();
++    if (on_card) {
++        std::vector<uint8_t*> down;
++        for (int l = 0; l < n_layers_; ++l)
++            for (int e = 0; e < n_expert_; ++e) {
++                const int32_t slot = res_[(size_t) l * n_expert_ + (size_t) e];
++                if (slot < 0) return true;
++                down.push_back(const_cast<uint8_t*>(slot_ptr(slot)) + fmt_[(size_t) l].down_off);
++            }
++        void* scratch = nullptr;
++        if (cudaMalloc(&scratch, down_bytes) != cudaSuccess) { (void) cudaGetLastError(); return true; }   // the rows stay as packed
++        const char* e = kernels::mxfp4_down_colmajor(down.data(), (int) down.size(), scratch, s_.n_embd, s_.n_ff, copy_stream_);
++        const cudaError_t done = cudaStreamSynchronize(copy_stream_);
++        cudaFree(scratch);
++        if (e || done != cudaSuccess) {
++            err = s_.name + ": permuting the experts' down matrices: " + (e ? e : cudaGetErrorString(done));
++            return false;
++        }
++        sparse_down_ = true;
++        basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x %d experts permuted on the card in %.2f s",
++                          n_layers_, n_expert_, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
++        return true;
++    }
+     const int n_threads = std::clamp((int) std::thread::hardware_concurrency() / 2, 1, 16);
+     std::atomic<int> next{0};
+     std::vector<std::thread> workers;
+@@ -233,6 +258,7 @@ void ExpertTier::init_sparse_down() {
+     for (int l = 0; l < n_layers_; ++l) fmt_[(size_t) l].sparse_down = true;
+     basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x %d experts permuted in %.2f s", n_layers_,
+                       n_expert_, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
++    return true;
+ }
+ 
+ // Non-evicting flat byte-packed PCIe fetch scratch, allocated only from headroom left free AFTER base/ext VRAM slots
+diff --git a/src/kernels/cuda/iq_kernels.cu b/src/kernels/cuda/iq_kernels.cu
+index 8990fb276..a0eb1cbdb 100644
+--- a/src/kernels/cuda/iq_kernels.cu
++++ b/src/kernels/cuda/iq_kernels.cu
+@@ -331,6 +331,20 @@ void native_expert_gateless(NativeExpertLayout& L, float cap) {
+     L.bytes = L.down_off + (size_t) L.n_embd * L.d_row + cpu::native_scale_bytes(L.gu_type, L.d_type);
+ }
+ 
++const char* mxfp4_down_colmajor(uint8_t* const* down, int n, void* scratch, int64_t n_embd, int64_t n_ff, void* stream) {
++    const cudaStream_t s = (cudaStream_t) stream;
++    const int groups = (int) (n_ff / 32);
++    const size_t bytes = (size_t) n_embd * groups * 17;
++    const dim3 grid((unsigned) (groups + kSpWarps - 1) / kSpWarps, (unsigned) (n_embd / 64));
++    for (int i = 0; i < n; ++i) {
++        mxfp4_down_colmajor_kernel<<<grid, kSpWarps * 32, 0, s>>>(down[i], (uint8_t*) scratch, (int) n_embd, groups);
++        cudaError_t e = cudaGetLastError();
++        if (e == cudaSuccess) e = cudaMemcpyAsync(down[i], scratch, bytes, cudaMemcpyDeviceToDevice, s);
++        if (e != cudaSuccess) return cudaGetErrorString(e);
++    }
++    return nullptr;
++}
++
+ uint64_t native_expert_stride(int type, uint64_t blob) {
+     const uint64_t block = type == 8 ? 34 : type == 40 ? 36 : type == 46 ? 132 : 1;   // Q8_0, NVFP4, MXFP8
+     uint64_t a = block, b = 16;
+diff --git a/src/kernels/cuda/mxfp4_down_sparse.cuh b/src/kernels/cuda/mxfp4_down_sparse.cuh
+index 2d199ffe2..e36c4875b 100644
+--- a/src/kernels/cuda/mxfp4_down_sparse.cuh
++++ b/src/kernels/cuda/mxfp4_down_sparse.cuh
+@@ -36,6 +36,26 @@ constexpr int kSpMinBlocks = 3;
+ constexpr int kSpQ8 = 36;         // sizeof(block_q8_1): ds (half2), then 32 codes
+ constexpr int kSpMaxRows = 256;   // the most grid rows (entries walked side by side) a call launches
+ 
++// The row-major down rows `src` into the layout above at `dst` (cpu::mxfp4_permute_down_colmajor on the card): a block
++// takes eight groups of 64 rows, a warp one group, a lane rows k and 32 + k.
++__global__ void mxfp4_down_colmajor_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int n_embd, int n_groups) {
++    const int cg = (int) blockIdx.x * kSpWarps + (int) (threadIdx.x >> 5), k = (int) (threadIdx.x & 31), ch = (int) blockIdx.y;
++    if (cg >= n_groups) return;
++    const size_t row_bytes = (size_t) n_groups * 17;
++    const uint8_t* lo = src + (size_t) (ch * 64 + k) * row_bytes + (size_t) cg * 17;
++    const uint8_t* hi = lo + 32 * row_bytes;
++    uint8_t* g = dst + (size_t) cg * (size_t) n_embd * 17;
++    g[ch * 64 + k] = lo[0];
++    g[ch * 64 + 32 + k] = hi[0];
++    uint8_t* col = g + n_embd + ch * 32 + k;
++    const size_t stride = (size_t) n_embd / 2;
++    for (int m = 0; m < 16; ++m) {   // block byte m: column m (low nibble) and column m + 16 (high nibble)
++        const uint32_t a = lo[1 + m], b = hi[1 + m];
++        col[(size_t) m * stride] = (uint8_t) ((a & 15u) | ((b & 15u) << 4));
++        col[(size_t) (m + 16) * stride] = (uint8_t) ((a >> 4) | (b & 0xF0u));
++    }
++}
++
+ // Shared memory of a block of 64 * ch rows at n_groups groups: the entry's q8_1 row (then, once every warp has read it,
+ // the eight warps' partial rows in its place), and the rows' scales of every group.
+ __host__ __device__ constexpr size_t sp_align16(size_t v) { return (v + 15) & ~(size_t) 15; }
+diff --git a/tests/kernels/native_expert_parity_gateless.cpp b/tests/kernels/native_expert_parity_gateless.cpp
+index 409edf73b..18376dd5d 100644
+--- a/tests/kernels/native_expert_parity_gateless.cpp
++++ b/tests/kernels/native_expert_parity_gateless.cpp
+@@ -446,6 +446,19 @@ struct SpExperts {
+                 cpu::mxfp4_permute_down_colmajor(cpu_c.data(), (int) GH, (int) GF);
+                 if (cpu_c != dc) { std::printf("down colmajor: the test's permute and the CPU tier's disagree\n"); return; }
+             }
++            if (b == 0) {   // the card's own permute, in place
++                void *p = nullptr, *tmp = nullptr;
++                cudaMalloc(&p, dc.size());
++                cudaMalloc(&tmp, dc.size());
++                cudaMemcpy(p, blob.data() + f.down_off, dc.size(), cudaMemcpyHostToDevice);
++                uint8_t* at = (uint8_t*) p;
++                const char* e = bk::mxfp4_down_colmajor(&at, 1, tmp, GH, GF, nullptr);
++                std::vector<uint8_t> card(dc.size());
++                cudaMemcpy(card.data(), p, card.size(), cudaMemcpyDeviceToHost);
++                cudaFree(p);
++                cudaFree(tmp);
++                if (e || card != dc) { std::printf("down colmajor: the card's permute differs %s\n", e ? e : ""); return; }
++            }
+             for (int k = b; k < nb; k += nbase) {
+                 cudaMemcpy((void*) rm[k], blob.data(), f.bytes, cudaMemcpyHostToDevice);
+                 cudaMemcpy((void*) cm[k], blob_c.data(), f.bytes, cudaMemcpyHostToDevice);

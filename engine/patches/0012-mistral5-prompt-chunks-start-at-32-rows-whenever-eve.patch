@@ -1,0 +1,24 @@
+From 740491dd4623ca11f2436b950fc372f3dcc75cad Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:40:21 +0100
+Subject: [PATCH 12/15] mistral5: prompt chunks start at 32 rows whenever every
+ expert is on the card
+
+off_card() says an expert may leave the card later; the threshold only needs where the experts are now.
+---
+ src/models/mistral5/session_prompt.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/models/mistral5/session_prompt.cpp b/src/models/mistral5/session_prompt.cpp
+index a55b84519..384a18a1d 100644
+--- a/src/models/mistral5/session_prompt.cpp
++++ b/src/models/mistral5/session_prompt.cpp
+@@ -116,7 +116,7 @@ bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err);
+ // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
+ int Session::chunk_from() const {
+     constexpr int kCopiedFrom = 320;
+-    return m_.experts()->off_card() ? kCopiedFrom : 2 * kRows;
++    return m_.experts()->all_on_card() ? 2 * kRows : kCopiedFrom;
+ }
+ 
+ // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle

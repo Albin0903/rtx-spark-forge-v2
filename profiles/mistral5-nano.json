@@ -1,0 +1,30 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "NemoChonk-Nano-95B-A7B-Preview-MXFP4-iq4nldense.basalt",
+      "alias": "Mistral-5-Nano-Preview",
+      "gpu": "0",
+      "max-context": 65536,
+      "kv": "fp8",
+      "max-running": 6,
+      "spec": 4,
+      "vram-reserve-mib": 700,
+      "ram-reserve-mib": 4096,
+      "prompt-cache": 32,
+      "checkpoint-pool-mib": 4096,
+      "conversation-cache-mib": 16384,
+      "conversation-cache-slots": 8,
+      "conversation-cache-min-free-mib": 4096,
+      "conversation-cache-disk-mib": 16384,
+      "conversation-cache-dir": "",
+      "reasoning-budget-tokens": 2048
+    }
+  ],
+  "server": {
+    "host": "127.0.0.1",
+    "port": 9950,
+    "force-call-on-reopen": true,
+    "totals-file": "none"
+  }
+}

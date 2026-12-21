@@ -1,0 +1,137 @@
+From a7feb28ecfae5eb10eb7dc157c7ea1d7649eb5b1 Mon Sep 17 00:00:00 2001
+From: Noir-Lime <Noir-Lime@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:37:18 +0100
+Subject: [PATCH 05/15] pr#3501: mistral5: run the routed branch beside the
+ mixer when all experts are on the main card (@Noir-Lime)
+
+---
+ src/models/mistral5/experts.cpp         | 15 ++++++++++++++-
+ src/models/mistral5/experts.hpp         |  2 ++
+ src/models/mistral5/session_batch.cpp   |  1 +
+ src/models/mistral5/session_forward.cpp | 22 +++++++++++++---------
+ 4 files changed, 30 insertions(+), 10 deletions(-)
+
+diff --git a/src/models/mistral5/experts.cpp b/src/models/mistral5/experts.cpp
+index 3dc4a15f1..616c82de9 100644
+--- a/src/models/mistral5/experts.cpp
++++ b/src/models/mistral5/experts.cpp
+@@ -33,6 +33,8 @@ struct TierExperts::Impl {
+     int n_layers = 0, n_expert = 0, k = 0, width = 0, learn_layers = 0;
+     int rows_cap = 0, pairs = 0;         // a window's rows and (row, slot) pairs at most: the model's batch rows
+     bool off = false;
++    size_t on_card_count = 0;            // entries in on_card that have a main-card address
++    bool all_on_card = false;            // every expert in the current tables has a main-card address
+     // placement, written between windows: the device tables and their pinned staging; the host's view of each expert
+     unsigned long long* d_tab = nullptr;   // [layer][n_expert] card addresses, then [layer][n_expert] the drafter's ring table
+     unsigned long long* h_tab = nullptr;   // (0 for an expert the second card holds: the only ones its doorbell takes)
+@@ -216,6 +218,8 @@ struct TierExperts::Impl {
+         const bool incremental = window && tables && same_backing();
+         if (incremental && res == seen_res) return true;
+         bool changed = !tables;
++        size_t next_on_card = incremental ? on_card_count : 0;
++        all_on_card = false;
+         tables = false;   // a failed rebuild or upload must force a full write on retry
+         for (int l = 0; l < n_layers; ++l) {
+             const size_t base = (size_t) l * n_expert;
+@@ -232,7 +236,13 @@ struct TierExperts::Impl {
+                 changed = changed || h_tab[base + e] != t;
+                 if (pd) pd->set(l, e, s.dev ? nullptr : s.peer);
+                 h_tab[base + e] = t;
+-                on_card[base + e] = t != 0;
++                const uint8_t on = t != 0 ? 1 : 0;
++                if (incremental) {
++                    if (on != on_card[base + e]) next_on_card = on ? next_on_card + 1 : next_on_card - 1;
++                } else {
++                    next_on_card += on;
++                }
++                on_card[base + e] = on;
+                 on_peer[base + e] = !s.dev && s.peer;
+                 const unsigned long long r = on_peer[base + e] ? 0 : 1;
+                 changed = changed || h_tab[tab_n() + base + e] != r;
+@@ -253,6 +263,8 @@ struct TierExperts::Impl {
+         }
+         if (incremental) seen_res = res;
+         else remember();
++        on_card_count = next_on_card;
++        all_on_card = tab_n() > 0 && next_on_card == tab_n();
+         tables = true;
+         return true;
+     }
+@@ -403,6 +415,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
+ }
+ 
+ bool TierExperts::off_card() const { return impl_->off; }
++bool TierExperts::all_on_card() const { return impl_->all_on_card; }
+ const unsigned long long* TierExperts::tab(int l) const { return impl_->d_tab + (size_t) l * impl_->n_expert; }
+ 
+ int32_t* TierExperts::choices(int l, int rows) const { return impl_->d_log + (size_t) l * impl_->log_stride(rows); }
+diff --git a/src/models/mistral5/experts.hpp b/src/models/mistral5/experts.hpp
+index e8874964b..b5841c363 100644
+--- a/src/models/mistral5/experts.hpp
++++ b/src/models/mistral5/experts.hpp
+@@ -35,6 +35,8 @@ public:
+ 
+     /// Some expert is (or may be) off the card: windows hand those pairs off and prompts stage them.
+     bool off_card() const;
++    /// Every expert of every layer in the current tables resides on the main card.
++    bool all_on_card() const;
+     /// Layer l's device table: n_expert blob addresses on the card, 0 off it.
+     const unsigned long long* tab(int l) const;
+ 
+diff --git a/src/models/mistral5/session_batch.cpp b/src/models/mistral5/session_batch.cpp
+index af7cb0006..e454557dc 100644
+--- a/src/models/mistral5/session_batch.cpp
++++ b/src/models/mistral5/session_batch.cpp
+@@ -58,6 +58,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
+         any_head_ = any_head_ || v.head[i] > 0;
+     }
+     key.push_back(any_head_ ? 1u : 0u);
++    key.push_back(m_.experts()->all_on_card() ? 1u : 0u);
+     const int slot = (int) (b.stage_n++ % kStage);
+     core::window_sync::host_sync(b.stage_ev[slot]);
+     int32_t* io = b.io_h + (size_t) slot * 2 * b.w.R;
+diff --git a/src/models/mistral5/session_forward.cpp b/src/models/mistral5/session_forward.cpp
+index f0aeb5dea..1da8b0a43 100644
+--- a/src/models/mistral5/session_forward.cpp
++++ b/src/models/mistral5/session_forward.cpp
+@@ -58,7 +58,8 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
+             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
+             body(w_, rows, head, keys, true);
+         } else {
+-            const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
++            const uint64_t key = ((uint64_t) keys << 17) | ((uint64_t) ex->all_on_card() << 16) |
++                                 ((uint64_t) head << 8) | (uint64_t) rows;
+             auto it = graphs_.find(key);
+             if (it != graphs_.end()) {
+                 ok = it->second.launch(stream_, err);
+@@ -438,19 +439,22 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
+         }
+         if (b.moe.layer >= 0) {
+             step({b.moe.read, b.moe.norm, w.xr, nullptr}, attn, 2);
+-            if (fork) {   // the card's own experts beside the mixer
+-                // The router, the latent projection and what leaves the card go first, on this stream: the mixer's first
+-                // product fills every SM for a while, and a kernel forked behind it waits for that. The route ends with
+-                // the doorbell when experts are off the card, otherwise with the latent projection, a
+-                // kernel that calls pdl_wait before it reads or writes anything; the product's own pdl_wait therefore
+-                // still covers everything before it
+-                const int32_t* ids = moe_route(w, b.moe, w.xr, rows, true);
++            if (fork) {
++                const bool route_first = !m_.experts()->all_on_card();
++                // When any expert is off the card, the router, the latent projection and what leaves the card go first,
++                // on this stream: the mixer's first product fills every SM for a while, and a kernel forked behind it waits
++                // for that. The route ends with the doorbell when experts are off the card, otherwise with the latent
++                // projection, a kernel that calls pdl_wait before it reads or writes anything; the product's own pdl_wait
++                // therefore still covers everything before it. When every expert is on the card there is no hand-off to
++                // start early, so the whole routed branch runs beside the mixer instead of delaying it.
++                const int32_t* ids = route_first ? moe_route(w, b.moe, w.xr, rows, true) : nullptr;
+                 cudaEventRecord(fork_ev_, stream_);
+                 cudaStreamWaitEvent(side_, fork_ev_, 0);
+                 std::swap(stream_, side_);
+                 {
+                     const bk::PdlScope pdl(true, true);
+-                    decode_own(w, b.moe, rows, ids);
++                    if (route_first) decode_own(w, b.moe, rows, ids);
++                    else moe_start(w, b.moe, w.xr, rows, true);
+                     if (overlap) finish();
+                 }
+                 std::swap(stream_, side_);

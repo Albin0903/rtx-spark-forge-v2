@@ -1,0 +1,15 @@
+# Local state, measurements and weights
+.local/
+travail/
+*.log
+*.gguf
+*.basalt
+*.safetensors
+
+# Built probe
+tools/gputrace/*
+!tools/gputrace/gputrace.cpp
+!tools/gputrace/build.bat
+
+__pycache__/
+.venv/

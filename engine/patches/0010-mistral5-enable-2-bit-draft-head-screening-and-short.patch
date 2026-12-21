@@ -1,0 +1,413 @@
+From 19e8b047eb0d4eb9bf3f7bce077a39aeeca7d060 Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 23:21:58 +0100
+Subject: [PATCH 10/15] mistral5: enable 2-bit draft head screening and
+ shortlist for GGML IQ4_NL/Q8_0 heads
+
+(cherry picked from commit e83490149ebaa3fcf67b818250eb63c5e9738b79)
+---
+ include/basalt/kernels/mx_screen.hpp          |   8 +
+ src/kernels/cuda/mx_screen.cu                 | 170 ++++++++++++++++++
+ .../mistral5/kernels/kernels_parity.cpp       |  90 ++++++++++
+ src/models/mistral5/model.cpp                 |  18 +-
+ src/models/mistral5/session_mtp.cpp           |   4 +
+ 5 files changed, 284 insertions(+), 6 deletions(-)
+
+diff --git a/include/basalt/kernels/mx_screen.hpp b/include/basalt/kernels/mx_screen.hpp
+index 125a4728b..0f3ed7e08 100644
+--- a/include/basalt/kernels/mx_screen.hpp
++++ b/include/basalt/kernels/mx_screen.hpp
+@@ -12,19 +12,27 @@ namespace basalt::kernels {
+ 
+ /// Whether rows of `n_in` values have a screen (the widths the kernels are built for).
+ bool mx_screen_supported(int n_in) noexcept;
++/// Whether GGML type `ggml_type` (IQ4_NL=20, Q8_0=8) and row width `n_in` have a 2-bit screen.
++bool ggml_screen_supported(int ggml_type, int n_in) noexcept;
+ /// The 2-bit copy of `n_rows` rows of `n_in` values, and the scratch a call needs.
+ size_t mx_screen_bytes(int n_in, int64_t n_rows);
+ size_t mx_screen_scratch_bytes(int64_t n_rows);
+ /// Packs the copy (mx_screen_bytes) from the head's rows.
+ void mx_screen_pack(const void* head_mxfp8, int n_in, int64_t n_rows, void* screen, void* stream);
++void ggml_screen_pack(int ggml_type, const void* head, int n_in, int64_t n_rows, void* screen, void* stream);
+ /// Repacks rows row0 .. row0 + n of a copy of `n_rows` rows (a head's rows rewritten in place). Capturable.
+ void mx_screen_pack_rows(const void* head_mxfp8, int n_in, int64_t n_rows, int64_t row0, int64_t n, void* screen,
+                          void* stream);
++void ggml_screen_pack_rows(int ggml_type, const void* head, int n_in, int64_t n_rows, int64_t row0, int64_t n,
++                           void* screen, void* stream);
+ /// out_id = the head's argmax over x_q8_1 (n_in values as q8_1 blocks), the lowest row on a tie; `map` (device, may be
+ /// null): a subset head's rows' tokens, out_id the pick's token.  out_prob / out_logprob, when given: the pick's softmax
+ /// probability over the head's rows (its log), the copy's approximate terms with the rescored rows' exact ones.
+ /// Capturable.
+ void mx_screen_top1(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in, int64_t n_rows,
+                     const int32_t* map, void* scratch, int32_t* out_id, float* out_prob, float* out_logprob, void* stream);
++void ggml_screen_top1(int ggml_type, const void* screen, const void* head, const void* x_q8_1, int n_in, int64_t n_rows,
++                      const int32_t* map, void* scratch, int32_t* out_id, float* out_prob, float* out_logprob,
++                      void* stream);
+ 
+ }  // namespace basalt::kernels
+diff --git a/src/kernels/cuda/mx_screen.cu b/src/kernels/cuda/mx_screen.cu
+index 96065e74f..d8adfed36 100644
+--- a/src/kernels/cuda/mx_screen.cu
++++ b/src/kernels/cuda/mx_screen.cu
+@@ -16,6 +16,79 @@ namespace basalt::kernels {
+ namespace {
+ 
+ constexpr int kMxBlock = 132;   // block_mxfp8: 4 UE8M0 scales, then 128 E4M3 codes
++constexpr int kTypeQ8_0 = 8;
++constexpr int kTypeIq4Nl = 20;
++
++__constant__ int8_t kIq4NlTable[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
++
++__device__ __forceinline__ float read_f16_le(const uint8_t* p) {
++    return __half2float(__ushort_as_half((uint16_t) (p[0] | (p[1] << 8))));
++}
++
++// One thread per 32-weight group: the group's GGML IQ4_NL or Q8_0 values fitted into the 2-bit copy.
++template <int TYPE, int N_IN>
++__global__ void ggml_screen_pack_kernel(const uint8_t* __restrict__ head, int64_t n_rows, int64_t row0, int64_t n,
++                                        uint4* __restrict__ wq, uint16_t* __restrict__ sc) {
++    constexpr int NB = N_IN / 32;
++    constexpr int kBlkBytes = TYPE == kTypeIq4Nl ? 18 : 34;
++    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n * NB) return;
++    const int64_t row = row0 + i / NB;
++    const int g = (int) (i % NB);
++    const uint8_t* blk = head + ((size_t) row * NB + (size_t) g) * kBlkBytes;
++    const float d = read_f16_le(blk);
++    float w[32];
++    if constexpr (TYPE == kTypeIq4Nl) {
++#pragma unroll
++        for (int j = 0; j < 16; ++j) {
++            const uint8_t q = blk[2 + j];
++            w[j] = d * (float) kIq4NlTable[q & 0xf];
++            w[j + 16] = d * (float) kIq4NlTable[q >> 4];
++        }
++    } else {
++#pragma unroll
++        for (int j = 0; j < 32; ++j) w[j] = d * (float) (int8_t) blk[2 + j];
++    }
++    px::pack_group<N_IN, true>(w, row, g, wq, sc);
++}
++
++// Exact rescore of the <= kMaxCand shortlisted rows for GGML IQ4_NL / Q8_0 (1 warp per shortlisted row).
++template <int TYPE>
++__global__ void __launch_bounds__(32) ggml_mmvq_rows_kernel(const uint8_t* __restrict__ head, const px::X81* __restrict__ x,
++                                                            int n_in, const int* __restrict__ rows, const int* __restrict__ count,
++                                                            float* __restrict__ out) {
++    constexpr int kBlkBytes = TYPE == kTypeIq4Nl ? 18 : 34;
++    pdl_launch_dependents();
++    pdl_wait();
++    const int c = (int) blockIdx.x;
++    if (c >= *count) return;
++    const int lane = threadIdx.x;
++    const int nb = n_in / 32;
++    const int64_t row = rows[c];
++    const uint8_t* rptr = head + (size_t) row * (size_t) nb * kBlkBytes;
++    float acc = 0.0f;
++    for (int g = lane; g < nb; g += 32) {
++        const uint8_t* blk = rptr + (size_t) g * kBlkBytes;
++        const float dw = read_f16_le(blk);
++        const float dx = __low2float(x[g].ds);
++        const int8_t* qx = x[g].qs;
++        int sumi = 0;
++        if constexpr (TYPE == kTypeIq4Nl) {
++#pragma unroll
++            for (int j = 0; j < 16; ++j) {
++                const uint8_t q = blk[2 + j];
++                sumi += (int) kIq4NlTable[q & 0xf] * (int) qx[j] + (int) kIq4NlTable[q >> 4] * (int) qx[j + 16];
++            }
++        } else {
++#pragma unroll
++            for (int j = 0; j < 32; ++j) sumi += (int) (int8_t) blk[2 + j] * (int) qx[j];
++        }
++        acc += dw * dx * (float) sumi;
++    }
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
++    if (lane == 0) out[c] = acc;
++}
+ 
+ // One thread per 32-weight group: the group's MXFP8 values fitted into the copy.
+ template <int N_IN>
+@@ -117,6 +190,10 @@ size_t picked_at(int64_t n_rows) { return (px::scratch_bytes(n_rows) + 255) / 25
+ 
+ bool mx_screen_supported(int n_in) noexcept { return n_in == 3072 || n_in == 2048 || n_in == 4096; }
+ 
++bool ggml_screen_supported(int ggml_type, int n_in) noexcept {
++    return (ggml_type == kTypeIq4Nl || ggml_type == kTypeQ8_0) && mx_screen_supported(n_in);
++}
++
+ size_t mx_screen_bytes(int n_in, int64_t n_rows) { return px::bytes(n_rows, n_in); }
+ 
+ size_t mx_screen_scratch_bytes(int64_t n_rows) { return picked_at(n_rows) + sizeof(Picked); }
+@@ -186,4 +263,97 @@ void mx_screen_top1(const void* screen, const void* head_mxfp8, const void* x_q8
+     check("mx_screen_top1");
+ }
+ 
++namespace {
++void pack_ggml(int ggml_type, const void* head, int n_in, int64_t n_rows, int64_t row0, int64_t n, void* screen,
++               cudaStream_t s) {
++    const unsigned blocks = (unsigned) ((n * (n_in / 32) + 127) / 128);
++    const uint8_t* h = (const uint8_t*) head;
++    uint16_t* sc = px::scales(screen, n_rows, n_in);
++    if (ggml_type == kTypeIq4Nl) {
++        if (n_in == 2048) ggml_screen_pack_kernel<kTypeIq4Nl, 2048><<<blocks, 128, 0, s>>>(h, n_rows, row0, n, (uint4*) screen, sc);
++        else if (n_in == 3072) ggml_screen_pack_kernel<kTypeIq4Nl, 3072><<<blocks, 128, 0, s>>>(h, n_rows, row0, n, (uint4*) screen, sc);
++        else ggml_screen_pack_kernel<kTypeIq4Nl, 4096><<<blocks, 128, 0, s>>>(h, n_rows, row0, n, (uint4*) screen, sc);
++    } else {
++        if (n_in == 2048) ggml_screen_pack_kernel<kTypeQ8_0, 2048><<<blocks, 128, 0, s>>>(h, n_rows, row0, n, (uint4*) screen, sc);
++        else if (n_in == 3072) ggml_screen_pack_kernel<kTypeQ8_0, 3072><<<blocks, 128, 0, s>>>(h, n_rows, row0, n, (uint4*) screen, sc);
++        else ggml_screen_pack_kernel<kTypeQ8_0, 4096><<<blocks, 128, 0, s>>>(h, n_rows, row0, n, (uint4*) screen, sc);
++    }
++}
++
++template <int TYPE, int N_IN, bool MAPPED>
++void launch_ggml_top1(const uint4* wq, const uint32_t* sc, const void* head, const void* x_q8_1, int n_in, int64_t n_rows,
++                      const int32_t* map, float2* cand, float2* part, Picked* pk, int32_t* out_id, float* out_prob,
++                      float* out_logprob, cudaStream_t s) {
++    const int tiles = (int) px::tiles(n_rows);
++    launch_pdl(mx_screen_score_kernel<N_IN, MAPPED>, dim3((unsigned) tiles), dim3(128), 0, s, wq, sc, (const px::X81*) x_q8_1,
++               (int) n_rows, map, cand, part);
++    launch_pdl(mx_screen_collect_kernel<MAPPED>, dim3(1), dim3(512), 0, s, tiles, (const float2*) cand, map, pk, out_id);
++    launch_pdl(ggml_mmvq_rows_kernel<TYPE>, dim3((unsigned) kCap), dim3(32), 0, s, (const uint8_t*) head,
++               (const px::X81*) x_q8_1, n_in, pk->list, &pk->count, pk->ex);
++    launch_pdl(mx_screen_pick_kernel<MAPPED>, dim3(1), dim3(32), 0, s, tiles, (const float2*) part, map, pk, out_id, out_prob,
++               out_logprob);
++}
++}  // namespace
++
++void ggml_screen_pack(int ggml_type, const void* head, int n_in, int64_t n_rows, void* screen, void* stream) {
++    if (!ggml_screen_supported(ggml_type, n_in)) {
++        basalt::log::error("basalt", "ggml_screen_pack: unsupported type %d width %d", ggml_type, n_in);
++        std::exit(1);
++    }
++    const cudaStream_t s = (cudaStream_t) stream;
++    cudaMemsetAsync(screen, 0, px::bytes(n_rows, n_in), s);
++    pack_ggml(ggml_type, head, n_in, n_rows, 0, n_rows, screen, s);
++    check("ggml_screen_pack");
++}
++
++void ggml_screen_pack_rows(int ggml_type, const void* head, int n_in, int64_t n_rows, int64_t row0, int64_t n, void* screen,
++                           void* stream) {
++    if (!ggml_screen_supported(ggml_type, n_in)) {
++        basalt::log::error("basalt", "ggml_screen_pack_rows: unsupported type %d width %d", ggml_type, n_in);
++        std::exit(1);
++    }
++    if (n <= 0) return;
++    pack_ggml(ggml_type, head, n_in, n_rows, row0, n, screen, (cudaStream_t) stream);
++    check("ggml_screen_pack_rows");
++}
++
++void ggml_screen_top1(int ggml_type, const void* screen, const void* head, const void* x_q8_1, int n_in, int64_t n_rows,
++                      const int32_t* map, void* scratch, int32_t* out_id, float* out_prob, float* out_logprob,
++                      void* stream) {
++    if (!ggml_screen_supported(ggml_type, n_in)) {
++        basalt::log::error("basalt", "ggml_screen_top1: unsupported type %d width %d", ggml_type, n_in);
++        std::exit(1);
++    }
++    const cudaStream_t s = (cudaStream_t) stream;
++    float2* cand = (float2*) scratch;
++    float2* part = cand + (size_t) px::tiles(n_rows) * px::kPer;
++    Picked* pk = (Picked*) ((char*) scratch + picked_at(n_rows));
++    const uint4* wq = (const uint4*) screen;
++    const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(screen), n_rows, n_in);
++#define GGML_TOP1(T, N, M) launch_ggml_top1<T, N, M>(wq, sc, head, x_q8_1, n_in, n_rows, map, cand, part, pk, out_id, out_prob, out_logprob, s)
++    if (ggml_type == kTypeIq4Nl) {
++        if (map) {
++            if (n_in == 2048) GGML_TOP1(kTypeIq4Nl, 2048, true);
++            else if (n_in == 3072) GGML_TOP1(kTypeIq4Nl, 3072, true);
++            else GGML_TOP1(kTypeIq4Nl, 4096, true);
++        } else {
++            if (n_in == 2048) GGML_TOP1(kTypeIq4Nl, 2048, false);
++            else if (n_in == 3072) GGML_TOP1(kTypeIq4Nl, 3072, false);
++            else GGML_TOP1(kTypeIq4Nl, 4096, false);
++        }
++    } else {
++        if (map) {
++            if (n_in == 2048) GGML_TOP1(kTypeQ8_0, 2048, true);
++            else if (n_in == 3072) GGML_TOP1(kTypeQ8_0, 3072, true);
++            else GGML_TOP1(kTypeQ8_0, 4096, true);
++        } else {
++            if (n_in == 2048) GGML_TOP1(kTypeQ8_0, 2048, false);
++            else if (n_in == 3072) GGML_TOP1(kTypeQ8_0, 3072, false);
++            else GGML_TOP1(kTypeQ8_0, 4096, false);
++        }
++    }
++#undef GGML_TOP1
++    check("ggml_screen_top1");
++}
++
+ }  // namespace basalt::kernels
+diff --git a/src/models/mistral5/kernels/kernels_parity.cpp b/src/models/mistral5/kernels/kernels_parity.cpp
+index 50d6f7200..ebb3e1fce 100644
+--- a/src/models/mistral5/kernels/kernels_parity.cpp
++++ b/src/models/mistral5/kernels/kernels_parity.cpp
+@@ -792,6 +792,95 @@ void test_head_screen() {
+ }
+ 
+ 
++// Synthetic IQ4_NL head test: ggml_screen_top1 matches exact argmax and ggml_screen_pack_rows is byte-identical.
++void test_ggml_screen() {
++    constexpr int K = 4096, N = 256, kBlk = 18;
++    constexpr int8_t kTab[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
++    std::mt19937 g(123);
++    const int nb = K / 32;
++    std::vector<uint8_t> head((size_t) N * nb * kBlk);
++    std::vector<float> deq((size_t) N * K);
++    auto f32_to_f16_bits = [](float f) -> uint16_t {
++        uint32_t x;
++        std::memcpy(&x, &f, 4);
++        const uint32_t s = (x >> 16) & 0x8000u;
++        const int e = (int) ((x >> 23) & 0xffu) - 127 + 15;
++        const uint32_t m = x & 0x7fffffu;
++        if (e <= 0) return (uint16_t) s;
++        if (e >= 31) return (uint16_t) (s | 0x7c00u);
++        return (uint16_t) (s | ((uint32_t) e << 10) | (m >> 13));
++    };
++    auto f16_bits_to_f32 = [](uint16_t h) -> float {
++        const uint32_t s = (uint32_t) (h & 0x8000u) << 16;
++        const int e = (h >> 10) & 31;
++        const uint32_t m = h & 0x3ffu;
++        uint32_t x = e == 0 ? s : (s | ((uint32_t) (e - 15 + 127) << 23) | (m << 13));
++        float f;
++        std::memcpy(&f, &x, 4);
++        return f;
++    };
++    for (int r = 0; r < N; ++r) {
++        for (int b = 0; b < nb; ++b) {
++            uint8_t* blk = head.data() + ((size_t) r * nb + b) * kBlk;
++            const uint16_t dh = f32_to_f16_bits(0.01f * (1.0f + (float) (g() % 4)));
++            blk[0] = (uint8_t) (dh & 0xffu);
++            blk[1] = (uint8_t) (dh >> 8);
++            const float d = f16_bits_to_f32(dh);
++            for (int j = 0; j < 16; ++j) {
++                const uint8_t lo = (uint8_t) (g() & 15), hi = (uint8_t) (g() & 15);
++                blk[2 + j] = (uint8_t) (lo | (hi << 4));
++                deq[(size_t) r * K + b * 32 + j] = d * (float) kTab[lo];
++                deq[(size_t) r * K + b * 32 + j + 16] = d * (float) kTab[hi];
++            }
++        }
++    }
++    cudaStream_t st;
++    cudaStreamCreate(&st);
++    uint8_t* d_head = dev(head);
++    const size_t sb = basalt::kernels::mx_screen_bytes(K, N), scr = basalt::kernels::mx_screen_scratch_bytes(N);
++    uint8_t *d_screen = zeros<uint8_t>(sb), *d_scr = zeros<uint8_t>(scr);
++    basalt::kernels::ggml_screen_pack(20, d_head, K, N, d_screen, st);
++    uint8_t* d_xq = zeros<uint8_t>((size_t) nb * 36);
++    int32_t* d_id = zeros<int32_t>(1);
++    float* d_lp = zeros<float>(1);
++    float* d_y = zeros<float>(N);
++    int matched = 0;
++    for (int t = 0; t < 12; ++t) {
++        const int plant = (int) (g() % N);
++        auto x = rnd(K, -1, 1, 1200 + t);
++        for (int i = 0; i < K; ++i) x[i] = 0.2f * x[i] + deq[(size_t) plant * K + i] * 25.0f;
++        float* d_x = dev(x);
++        basalt::kernels::native_quantize_q8_1(d_x, d_xq, K, 1, st);
++        basalt::kernels::native_mmvq(20, d_head, d_xq, d_y, K, N, 1, st);
++        basalt::kernels::ggml_screen_top1(20, d_screen, d_head, d_xq, K, N, nullptr, d_scr, d_id, nullptr, d_lp, st);
++        cudaStreamSynchronize(st);
++        const auto y = host(d_y, N);
++        int best = 0;
++        for (int r = 1; r < N; ++r) if (y[r] > y[best]) best = r;
++        const int id = host(d_id, 1)[0];
++        matched += (id == best);
++        expect(id == best, "ggml_screen_top1 IQ4_NL: matches exact argmax");
++        cudaFree(d_x);
++    }
++    std::vector<uint8_t> h2(head.rbegin(), head.rend());
++    const int64_t rb = (int64_t) nb * kBlk, row0 = 40, n = 19;
++    uint8_t *d_h2 = dev(h2), *d_s2 = zeros<uint8_t>(sb), *d_s3 = zeros<uint8_t>(sb);
++    basalt::kernels::ggml_screen_pack(20, d_h2, K, N, d_s2, st);
++    cudaMemcpyAsync(d_h2 + row0 * rb, d_head + row0 * rb, (size_t) (n * rb), cudaMemcpyDeviceToDevice, st);
++    basalt::kernels::ggml_screen_pack_rows(20, d_h2, K, N, row0, n, d_s2, st);
++    basalt::kernels::ggml_screen_pack(20, d_h2, K, N, d_s3, st);
++    cudaStreamSynchronize(st);
++    const auto a = host(d_s2, sb), b = host(d_s3, sb);
++    const bool same = std::memcmp(a.data(), b.data(), sb) == 0;
++    std::printf("ggml screen IQ4_NL: %d/12 exact argmax, repack %s\n", matched, same ? "byte-identical" : "DIFFERS");
++    expect(same, "ggml_screen_pack_rows IQ4_NL: byte-identical to full pack");
++    for (void* p : {(void*) d_head, (void*) d_screen, (void*) d_scr, (void*) d_xq, (void*) d_id, (void*) d_lp, (void*) d_y,
++                    (void*) d_h2, (void*) d_s2, (void*) d_s3})
++        cudaFree(p);
++    cudaStreamDestroy(st);
++}
++
++
+ }  // namespace
+ 
+ int main(int argc, char** argv) {
+@@ -815,6 +904,7 @@ int main(int argc, char** argv) {
+         test_topk_split();
+         test_vision();
+         test_head_screen();
++        test_ggml_screen();
+         if (do_bench) {
+             decode_bench_detail::run_decode_grouped_bench();
+             mma_peak_detail::run_mma_peak_bench();
+diff --git a/src/models/mistral5/model.cpp b/src/models/mistral5/model.cpp
+index 355242d50..9d10faff3 100644
+--- a/src/models/mistral5/model.cpp
++++ b/src/models/mistral5/model.cpp
+@@ -215,7 +215,10 @@ void Mistral5Model::draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, vo
+     std::copy(ids.begin(), ids.end(), dctx_host_ + (at - dbase_));
+     cudaMemcpyAsync(dctx_ids_ + (at - dbase_), dctx_host_ + (at - dbase_), (size_t) k * 4, cudaMemcpyHostToDevice, s);
+     kernels::gather_rows(head_.w, rb, dctx_ids_ + (at - dbase_), k, const_cast<uint8_t*>(dhead_.w) + at * rb, s);
+-    basalt::kernels::mx_screen_pack_rows(dhead_.w, (int) head_.K, dhead_.rows, at, k, head_screen_, s);
++    if (head_.type == kTypeMxfp8)
++        basalt::kernels::mx_screen_pack_rows(dhead_.w, (int) head_.K, dhead_.rows, at, k, head_screen_, s);
++    else
++        basalt::kernels::ggml_screen_pack_rows(head_.type, dhead_.w, (int) head_.K, dhead_.rows, at, k, head_screen_, s);
+     cudaMemcpyAsync(dmap_ + at, dctx_ids_ + (at - dbase_), (size_t) k * 4, cudaMemcpyDeviceToDevice, s);
+ }
+ 
+@@ -444,17 +447,17 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
+             return fail(err);
+         mtp_ = true;
+         drafts_ = std::min({req.spec - 1, g.mtp_depth, kMaxDrafts});
+-        if (head_.type == kTypeMxfp8) {
++        if (head_.type == kTypeMxfp8 || basalt::kernels::ggml_screen_supported(head_.type, (int) E)) {
+             if (!draft_vocab(err)) return fail(err);
+             // the drafts pick from the draft head through a 2-bit copy of its rows: the rows near the copy's best scored exactly
+             const int64_t dv = dmap_ ? dhead_.rows : V;
+             if (!basalt::kernels::mx_screen_supported((int) E) ||
+                 !(head_screen_ = (uint8_t*) device_buf(basalt::kernels::mx_screen_bytes((int) E, dv))))
+                 return fail("the draft head's 2-bit copy: " + std::to_string(basalt::kernels::mx_screen_bytes((int) E, dv) >> 20) + " MiB");
+-            basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
+-                              (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
++            basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows (type %d), %.0f MiB", (long long) dv,
++                              head_.type, (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
+         } else {
+-            if (!draft_vocab_file().empty() && draft_vocab_file() != "none") return fail("--draft-vocab requires an MXFP8 draft head");
++            if (!draft_vocab_file().empty() && draft_vocab_file() != "none") return fail("--draft-vocab requires an MXFP8, IQ4_NL or Q8_0 draft head");
+             basalt::log::info("basalt mistral5", "draft head: the whole vocabulary in GGML type %d", head_.type);
+         }
+     }
+@@ -664,7 +667,10 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
+         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's rows did not copy"};
+     }
+     if (head_screen_) {   // the draft head is on the card now
+-        basalt::kernels::mx_screen_pack(draft_head().w, (int) pack_.geo.n_embd, draft_head().rows, head_screen_, nullptr);
++        if (head_.type == kTypeMxfp8)
++            basalt::kernels::mx_screen_pack(draft_head().w, (int) pack_.geo.n_embd, draft_head().rows, head_screen_, nullptr);
++        else
++            basalt::kernels::ggml_screen_pack(head_.type, draft_head().w, (int) pack_.geo.n_embd, draft_head().rows, head_screen_, nullptr);
+         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's copy failed"};
+     }
+     if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
+diff --git a/src/models/mistral5/session_mtp.cpp b/src/models/mistral5/session_mtp.cpp
+index 9da2794d1..d6231b2cd 100644
+--- a/src/models/mistral5/session_mtp.cpp
++++ b/src/models/mistral5/session_mtp.cpp
+@@ -187,6 +187,10 @@ void Session::draft_chain(int j0, int j1, int64_t keys) {
+             bk::native_quantize_q8_1(w.hn, w.xq, E, 1, stream_);
+             bk::mx_screen_top1(m_.head_screen(), head.w, w.xq, E, head.rows, m_.draft_map(), ds_.screen,
+                                ds_.io + kMaxDrafts + 1 + j, m_.draft_map() ? lp : nullptr, m_.draft_map() ? nullptr : lp, stream_);
++        } else if (bk::ggml_screen_supported(head.type, E) && m_.head_screen()) {
++            bk::native_quantize_q8_1(w.hn, w.xq, E, 1, stream_);
++            bk::ggml_screen_top1(head.type, m_.head_screen(), head.w, w.xq, E, head.rows, m_.draft_map(), ds_.screen,
++                                 ds_.io + kMaxDrafts + 1 + j, m_.draft_map() ? lp : nullptr, m_.draft_map() ? nullptr : lp, stream_);
+         } else {
+             mx8(w, head, w.hn, 1, ds_.logits);
+             bk::SamplerParams greedy;

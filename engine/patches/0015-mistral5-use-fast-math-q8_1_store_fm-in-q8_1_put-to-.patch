@@ -1,0 +1,44 @@
+From fc0a45499538538723e7cfb027a7db26b108905f Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:20:56 +0100
+Subject: [PATCH 15/15] mistral5: use fast-math q8_1_store_fm in q8_1_put to
+ fix gdp_gate_norm bit parity
+
+---
+ src/models/mistral5/kernels/q8_1_put.cuh | 13 +++----------
+ 1 file changed, 3 insertions(+), 10 deletions(-)
+
+diff --git a/src/models/mistral5/kernels/q8_1_put.cuh b/src/models/mistral5/kernels/q8_1_put.cuh
+index b8a3a96c8..10427a5a7 100644
+--- a/src/models/mistral5/kernels/q8_1_put.cuh
++++ b/src/models/mistral5/kernels/q8_1_put.cuh
+@@ -2,7 +2,7 @@
+ // basalt::kernels::native_quantize_q8_1: the glue kernels that feed a product leave its codes beside their output.
+ #pragma once
+ 
+-#include "basalt/kernels/q8_1_finite.hpp"
++#include "basalt/kernels/q8_1_fm.cuh"
+ 
+ #include <cuda_fp16.h>
+ 
+@@ -15,18 +15,11 @@ struct Q81 {   // a q8_1 block, as native_quantize_q8_1 writes it
+     int8_t qs[32];
+ };
+ static_assert(sizeof(Q81) == 36, "q8_1 block");
++static_assert(sizeof(Q81) == sizeof(basalt::kernels::Q81Fm), "q8_1_fm layout");
+ 
+ /// Value i of a q8_1 row set from the warp's lanes, lane l holding value i - i % 32 + l (every lane calls it).
+ __device__ __forceinline__ void q8_1_put(float xi, Q81* y, int64_t i) {
+-    float amax = fabsf(xi), sum = xi;
+-#pragma unroll
+-    for (int o = 16; o; o >>= 1) {
+-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+-        sum += __shfl_xor_sync(0xffffffffu, sum, o);
+-    }
+-    const float d = basalt::kernels::q8_1_finite(amax / 127.0f);
+-    y[i / 32].qs[i % 32] = basalt::kernels::q8_1_quant(xi, d, amax);
+-    if (i % 32 == 0) y[i / 32].ds = basalt::kernels::q8_1_ds(d, sum);
++    basalt::kernels::q8_1_store_fm(xi, reinterpret_cast<basalt::kernels::Q81Fm*>(y), (size_t) (i / 32), (int) (i & 31));
+ }
+ 
+ }  // namespace basalt::models::mistral5

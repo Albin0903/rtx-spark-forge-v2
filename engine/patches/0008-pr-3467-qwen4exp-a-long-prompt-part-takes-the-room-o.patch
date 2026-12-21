@@ -1,0 +1,60 @@
+From 618174c5ac37300f3ba32353703fd44386e68e13 Mon Sep 17 00:00:00 2001
+From: bibo242 <bibo242@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:37:21 +0100
+Subject: [PATCH 08/15] pr#3467: qwen4exp: a long prompt part takes the room of
+ conversations parked for it (@bibo242)
+
+---
+ src/models/qwen4exp/serve/engine.hpp      | 1 +
+ src/models/qwen4exp/serve/prompt_read.cpp | 7 +++++++
+ src/models/qwen4exp/serve/slots.cpp       | 7 +++++++
+ 3 files changed, 15 insertions(+)
+
+diff --git a/src/models/qwen4exp/serve/engine.hpp b/src/models/qwen4exp/serve/engine.hpp
+index 664b92ce2..a5950a5ed 100644
+--- a/src/models/qwen4exp/serve/engine.hpp
++++ b/src/models/qwen4exp/serve/engine.hpp
+@@ -742,6 +742,7 @@ private:
+     bool zero_slot(int b, std::string& e);
+     basalt::model::Result slot_kv_back(int b, int64_t positions);
+     void slot_kv_trim(int b, int64_t positions);
++    bool trims_due() const;
+     void trims_due_apply();
+     void room_take();
+     uint64_t slot_room_wanted(int b, int64_t positions);
+diff --git a/src/models/qwen4exp/serve/prompt_read.cpp b/src/models/qwen4exp/serve/prompt_read.cpp
+index 1088c36c6..e6d668e99 100644
+--- a/src/models/qwen4exp/serve/prompt_read.cpp
++++ b/src/models/qwen4exp/serve/prompt_read.cpp
+@@ -328,6 +328,13 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
+     // an idle engine.
+     beside_ = false;   // a read owns the card: the slots wait for it (the shared engine reads one prompt at a time)
+     if (rt_.pf_parts.empty()) return true;                     // its own buffers: nothing to lend
++    // Idle conversations parked for this read still back their cells, because a loan was out. A part longer than the loan's
++    // chunk gives the loan back and takes that room before it plans its own.
++    if (rt_.stages.empty() && tokens > rt_.o.prefill_chunk && rt_.trims_due()) {
++        if (!refill(e)) return false;
++        rt_.trims_due_apply();
++        rt_.room_take();
++    }
+     // the ring depth this read's layout uses; every size computed below (and the layout) follows it, and
+     // the full depth is restored on the way out for the sizing done elsewhere
+     basalt::prefill::Prefill::set_ring_depth(beside_ ? rt_.kRingDecoding : kFullRing);
+diff --git a/src/models/qwen4exp/serve/slots.cpp b/src/models/qwen4exp/serve/slots.cpp
+index 0a02c7e90..57a139142 100644
+--- a/src/models/qwen4exp/serve/slots.cpp
++++ b/src/models/qwen4exp/serve/slots.cpp
+@@ -225,6 +225,13 @@ void Engine::slot_kv_trim(int b, int64_t positions) {
+     regrow_due_ = true;
+ }
+ 
++// whether a trim waits for a loan to come back
++bool Engine::trims_due() const {
++    for (const int64_t keep : trim_due_)
++        if (keep >= 0) return true;
++    return false;
++}
++
+ // the cache maps its tail again where the cells left room, on every side (best effort: a side that fails is logged, the others still map)
+ // the trims a loan held back, once it is back (between rounds and before a slot backs cells)
+ void Engine::trims_due_apply() {

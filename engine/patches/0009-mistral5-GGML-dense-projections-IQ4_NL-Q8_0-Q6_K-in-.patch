@@ -1,0 +1,1181 @@
+From f39a8d198cc96f43b18b3a521e180c47c1408a78 Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:39:26 +0100
+Subject: [PATCH 09/15] mistral5: GGML dense projections (IQ4_NL, Q8_0, Q6_K)
+ in packs, decode and prompts
+
+Ported from flakeforever's #3135 and our IQ4_NL extension onto the MXFP8 paths of #3827.
+
+Co-Authored-By: flakeforever <flakeforever@users.noreply.github.com>
+---
+ docs/model-file/mistral5.md               |  18 +++-
+ docs/models/mistral5.md                   |  21 +++--
+ docs/precision/mistral5.md                |  28 ++++--
+ src/models/mistral5/kernels/ops.cu        |   2 +-
+ src/models/mistral5/memory_plan.cpp       |   6 +-
+ src/models/mistral5/mistral5.cmake        |   2 +-
+ src/models/mistral5/model.cpp             |  80 +++++++++++-----
+ src/models/mistral5/model.hpp             |   7 +-
+ src/models/mistral5/prompt.cpp            | 108 ++++++++++++++++++----
+ src/models/mistral5/prompt.hpp            |  31 +++++--
+ src/models/mistral5/session_forward.cpp   |  38 ++++++--
+ src/models/mistral5/session_mtp.cpp       |  15 ++-
+ tools/convert/checkpoint_mistral5.py      |  48 ++++++++--
+ tools/convert/convert.py                  |  30 +++++-
+ tools/convert/test_checkpoint_mistral5.py |  65 +++++++++++++
+ tools/convert/verify_mistral5.py          |   5 +-
+ 16 files changed, 407 insertions(+), 97 deletions(-)
+
+diff --git a/docs/model-file/mistral5.md b/docs/model-file/mistral5.md
+index 4d2f9d829..9bd517645 100644
+--- a/docs/model-file/mistral5.md
++++ b/docs/model-file/mistral5.md
+@@ -22,8 +22,10 @@ python3 tools/convert/convert.py --checkpoint Mistral-5-Nano-Preview \
+   --out Mistral-5-Nano-Preview-MXFP4.basalt --workers 16
+ ```
+ 
+-`--no-vision` leaves the image encoder out; `--name` sets the name the API reports. The conversion reads the release once,
+-holds no tensor whole, and takes a few minutes on a machine with enough cores and a fast disk.
++`--no-vision` leaves the image encoder out; `--name` sets the name the API reports. `--dense-q8-0` builds the dense
++projections as Q8_0, and `--dense-q IQ4_NL` or `--dense-q Q6_K` selects those GGML formats instead of MXFP8. The
++dense-format choices are mutually exclusive and apply only to a Mistral 5 checkpoint without `--sections-from`. The
++conversion reads the release once, holds no tensor whole, and takes a few minutes on a machine with enough cores and a fast disk.
+ 
+ ## What the file holds
+ 
+@@ -35,11 +37,15 @@ The model has 72 blocks (32 DeltaProduct mixers, 8 sparse attention, 28 MoE and
+ | Sparse attention projections, indexer queries | MXFP8 under the release's own block-32 scales |
+ | Shared experts, dense MLPs, MTP input projection | MXFP8 under the release's own block-32 scales |
+ | DeltaProduct mixer projections | MXFP8, the smallest power-of-two scale per 32 values |
+-| Output head | MXFP8, the smallest power-of-two scale per 32 values (the drafter screens with a 2-bit copy of it made at load; the main model verifies) |
++| Output head | MXFP8, the smallest power-of-two scale per 32 values |
+ | Token embedding, routers, latent projections, decay and beta projections, indexer keys and head weights | BF16, as stored |
+ | Norms, short convolutions, decay terms, residual streams' read, write and retain logits, router biases | F32 |
+ | Vision tower, merger and adapter | BF16, as stored |
+ 
++The projection rows above are MXFP8 in the default pack. A dense-format option replaces all of them, including the
++output head, with the selected GGML type. An MXFP8 drafter screens the head with a 2-bit copy made at load; a non-MXFP8
++draft head scores the whole vocabulary, and `--draft-vocab` requires an MXFP8 head. The main model verifies either way.
++
+ ## Sections
+ 
+ - `experts`, `experts.layout`: the routed experts of the 28 MoE layers and of the MTP block (last), 512 to a layer, one MXFP4
+@@ -52,6 +58,8 @@ The model has 72 blocks (32 DeltaProduct mixers, 8 sparse attention, 28 MoE and
+     own block-32 scales for the sparse attention's projections, the indexer's queries, the shared experts, the dense MLPs and
+     the MTP input projection (`mxfp8_release`); under the smallest power-of-two scale per 32 values that brings the largest
+     magnitude within 448 for the DeltaProduct projections and the output head (`mxfp8_own`).
++  - Q8_0 (type 8), IQ4_NL (type 20) or Q6_K (type 14), when selected by a dense-format option: the same dense projections
++    rounded once from BF16 with the ggml reference codec. `meta.tensors` records each type and `meta.checkpoint` its rounding.
+   - BF16 as stored: the token embedding, the routers, the latent projections, the decay and beta projections, the indexer's
+     keys and head weights, and the vision tower, merger and adapter.
+   - F32: norms, the short convolutions, decay terms, the residual streams' read, write and retain logits, router biases.
+@@ -70,7 +78,7 @@ python3 tools/convert/convert.py --verify Mistral-5-Nano-Preview-MXFP4.basalt --
+ ```
+ 
+ reads the pack back against the release it was built from and writes nothing: every section's SHA-256, the sources and the
+-two JSON files against `meta`, the tensor table against the converter's plan of the release, every expert and every tensor
+-repeated from the release (the roundings are deterministic) and compared byte for byte, the experts layout, and the
++two JSON files against `meta`, the tensor table against the converter's plan for the pack's recorded dense format, every
++expert and every tensor repeated from the release (the roundings are deterministic) and compared byte for byte, the experts layout, and the
+ tokenizer sections. It exits 0 when everything agrees. `tools/convert/test_checkpoint_mistral5.py` converts and verifies a
+ small synthetic release and shows that a flipped byte in any section kind is refused.
+diff --git a/docs/models/mistral5.md b/docs/models/mistral5.md
+index 1dced29a1..e0f8da47d 100644
+--- a/docs/models/mistral5.md
++++ b/docs/models/mistral5.md
+@@ -23,13 +23,16 @@ python3 tools/convert/convert.py \
+   --workers 16
+ ```
+ 
+-`--no-vision` leaves the image encoder out. The pack is 55.15 GiB with vision.
++`--no-vision` leaves the image encoder out. The default MXFP8 pack is 55.15 GiB with vision.
+ 
+ - Routed experts: MXFP4 as released (the release's E2M1 values and power-of-two scales, packed bit-exact), each expert
+   one blob of its up rows and its down rows (no gate).
+ - Projections the release stores with power-of-two scales per 32 values (attention, shared experts, dense MLPs, the
+   indexer's queries, the MTP input projection): MXFP8 with those scales, one rounding from BF16. The DeltaProduct
+   projections and the output head: MXFP8 with the smallest power-of-two scale per 32 values, one rounding from BF16.
++  `--dense-q8-0` or `--dense-q IQ4_NL|Q6_K` instead rounds all these dense projections, including the head, to the
++  selected GGML type; the routed experts stay MXFP4. A non-MXFP8 draft head scores the whole vocabulary, and
++  `--draft-vocab` requires an MXFP8 head.
+ - Routers, latent projections, decay and beta projections, the indexer's keys and head weights, the token embedding and
+   the vision tower: BF16 as stored. Norms, convolutions, residual logits and router biases: F32.
+ - The tokenizer (Tekken) and the model's settings come from `tekken.json` and `params.json`.
+@@ -65,12 +68,13 @@ The `mistral5` architecture (code in `src/models/mistral5`):
+   once for the pass while each chunk keeps its own residual streams and positions. If even one chunk cannot fit,
+   the engine halves its width and tries to fit the extra streams again at that width.
+   A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
+-  The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
+-  int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
+-  as decode windows.
+-- **Decode:** windows of up to 16 rows. The projections read their weights once a window, the experts run grouped by
+-  expert, the attention splits each row's chosen keys in chunks and merges them, so a row's result does not depend on the
+-  rows beside it: drafting gives plain decoding's tokens.
++  The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32
++  values); another dense format uses its GGML MMQ products and keeps a generic MLP's intermediate rows in FP32. The
++  experts are grouped by expert on the int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is
++  kept as the rows go. Shorter reads run as decode windows.
++- **Decode:** windows of up to 16 rows. Each projection uses the native product for its format and reads its weights once
++  a window; the experts run grouped by expert, the attention splits each row's chosen keys in chunks and merges them, so
++  a row's result does not depend on the rows beside it: drafting gives plain decoding's tokens.
+ 
+ ## Memory
+ 
+@@ -97,7 +101,8 @@ If the startup log shows expert homes on the main card and long prompts fall bac
+   conversation when no borrowable copies remain;
+   16,384-row chunks run when more free memory is available. On a card where the reserve does not fit beside every
+   expert, fewer experts keep VRAM homes and the rest move to RAM or the file tier; `--expert-cache` still caps the homes
+-  exactly. A card holding only copies keeps no such room: a prompt borrows the copies.
++  exactly. The reservation uses the pack's dense projection format, including the generic GGML path's additional input and
++  intermediate rows. A card holding only copies keeps no such room: a prompt borrows the copies.
+ - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
+   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
+   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
+diff --git a/docs/precision/mistral5.md b/docs/precision/mistral5.md
+index 2b84fa2ed..ccead44f9 100644
+--- a/docs/precision/mistral5.md
++++ b/docs/precision/mistral5.md
+@@ -18,7 +18,12 @@ the release's own bits. The method is the [quality suite](quality-suite.md); the
+ | DeltaProduct state | F32 |
+ | Attention cache | one FP8 (E4M3) row of 528 bytes and one indexer row of 132 bytes a position (the release's own FP8 rows); `--kv int8` stores the attention rows as int8 with the same scales |
+ 
+-Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in one step, and a pack holds one copy of each tensor.
++The table describes the default pack. `--dense-q8-0` and `--dense-q IQ4_NL|Q6_K` replace every MXFP8 projection above
++with the selected GGML type, rounded once from BF16 with the ggml reference codec; the routed experts and the other rows
++do not change.
++
++Nothing is rounded twice: every quantized dense tensor comes from the BF16 checkpoint in one step, and a pack holds one
++copy of each tensor.
+ 
+ - **Decode:** the MXFP8 projections and the routed experts on the card read 8-bit activations (q8_1: int8 codes with one
+   scale per 32 values), quantized from the FP32 rows once a product; experts the CPU computes read the same q8_1 activations for
+@@ -26,16 +31,19 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
+   RAM), accumulate the down projection directly from the FP32 squared-ReLU hidden rows instead of rounding to q8_1 first. The
+   card and the CPU sum the same product in a different order, so a greedy reply can depend on which experts sit where.
+ - **Prompt:** the MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32
+-  values); the experts run grouped by expert on the int8 tensor cores against their MXFP4 bytes in place. A read of 32 rows or
+-  fewer runs as decode windows. A prompt chunk's DeltaProduct scan sums a row's dot products of the state in a different order from a window's scan (all of
+-  a row's dots together, the steps' coupling from the rows' inner products), so a prompt's states and a window's differ in the last
+-  FP32 bits; both are within 1e-6 of an FP64 reference.
++  values); another dense format uses its GGML MMQ products with q8_1 activations and keeps a generic MLP's intermediate
++  rows in FP32. The experts run grouped by expert on the int8 tensor cores against their MXFP4 bytes in place. A read at
++  or below the chunk threshold runs as decode windows. A prompt chunk's DeltaProduct scan sums a row's dot
++  products of the state in a different order from a window's scan (all of a row's dots together, the steps' coupling from
++  the rows' inner products), so a prompt's states and a window's differ in the last
++  FP32 bits; the parity test checks both against an FP64 reference.
+ - **Indexer:** the scores that choose each row's best 2,048 keys use the FP8 indexer keys the release specifies; the attention
+   itself reads the FP8 key and value rows.
+ - **Drafting:** the MTP drafter only proposes; verify keeps what plain decoding would have produced, and the kernels' sums are in
+   a fixed order per row, so a row's bits do not depend on the rows beside it. Greedy output is the same with drafting on or off
+   and at any window width when the experts sit in the same places. A start with `--spec 0` loads no drafter, so its expert cache
+   holds a different number of experts per layer than a drafting start, and the card and the CPU can round an expert differently.
++  A non-MXFP8 draft head scores the whole vocabulary; `--draft-vocab` requires an MXFP8 head.
+ - **Vision:** the encoder runs its BF16 weights with BF16 activations and FP32 accumulation. Against a float32 reference of the
+   same tower on the CPU, the rows' cosine averages 0.993 to 0.9999 over a picture (relative L2 error 0.01 to 0.13, growing with
+   the number of patches); the same tower run in BF16 in torch lands about twice as far from the float32 rows as the engine does.
+@@ -50,7 +58,8 @@ by greedy decoding with the model thinking: Mistral's template has no setting th
+ reasoning effort `low`, and the assistant rows include the `[THINK]` blocks. Token caps are four times the other models', and 359
+ of the conversations ended on their own. Because of the thinking, these numbers are not directly comparable with other models'.
+ 
+-The pack scores through the decode path that serves requests (`--spec 0`), on one RTX 5090 with `--kv fp8` (the default):
++The default MXFP8 pack scores through the decode path that serves requests (`--spec 0`), on one RTX 5090 with `--kv fp8`
++(the default):
+ 
+ | Kind | KLD mean |
+ | --- | ---: |
+@@ -63,8 +72,11 @@ The pack scores through the decode path that serves requests (`--spec 0`), on on
+ | **all** | **0.00601 ± 0.00016** |
+ 
+ Over the whole suite: top-1 agreement **97.32%**, PPL ratio **1.0053**. The error bar is the conversation bootstrap of the
+-[suite](quality-suite.md#design). Most of the weights are the release's own bits, and what the pack rounds (MXFP8 under the release's block
+-scales) is the format the model was trained in.
++[suite](quality-suite.md#design). Most of the weights are the release's own bits, and what this pack rounds (MXFP8 under the
++release's block scales) is the format the model was trained in.
++
++These measurements qualify only the default MXFP8 pack. Q8_0, IQ4_NL and Q6_K change the dense projections' numerics and
++need their own paired quality-suite result; converter and kernel tests are not a quality score.
+ 
+ `--kv int8` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and compute on the
+ card in the same way as the main card's.
+diff --git a/src/models/mistral5/kernels/ops.cu b/src/models/mistral5/kernels/ops.cu
+index 5badf6fad..8e1bcd808 100644
+--- a/src/models/mistral5/kernels/ops.cu
++++ b/src/models/mistral5/kernels/ops.cu
+@@ -750,7 +750,7 @@ __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* _
+         const size_t col = ((size_t) r * heads + h) * kGdpV + lane + 32 * i;
+         if (y) y[col] = v;
+         if constexpr (MX) prefill::mxfp8::put_block(v, codes, col, gridDim.y, heads * kGdpV);
+-        else q8_1_put(v, static_cast<Q81*>(codes), col);
++        else if (codes) q8_1_put(v, static_cast<Q81*>(codes), col);
+     }
+ }
+ 
+diff --git a/src/models/mistral5/memory_plan.cpp b/src/models/mistral5/memory_plan.cpp
+index ab870d460..4dcd6ac86 100644
+--- a/src/models/mistral5/memory_plan.cpp
++++ b/src/models/mistral5/memory_plan.cpp
+@@ -2,6 +2,7 @@
+ // pack's table, the draft head, the sizes the start keeps free beside the expert tier (size_start, tier_reserve: the same
+ // functions the start calls) and the tier's placement (model::plan_tier) from the tier's own reserve.
+ #include "models/mistral5/model.hpp"
++#include "models/mistral5/prompt.hpp"
+ 
+ #include "basalt/core/alloc_granule.hpp"
+ #include "basalt/core/peer_experts.hpp"
+@@ -137,12 +138,13 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
+         for (const char* k : {"enorm", "hnorm", "norm", "attn_norm", "ffn_norm", "eh_proj"}) d.add(std::string("mtp.") + k);
+         d.sdsa("mtp.");
+         d.moe("mtp.");
++        const TensorRef* head = read.pack.find("output");
+         std::vector<int32_t> ids;
+         std::string path, note;
+         if (const std::string e = read_draft_ids(g.n_vocab, ids, path, note); !e.empty()) {
+             p.why = "mistral5: " + e;
+         } else {
+-            d.bytes += draft_head_bytes(g, ids.size());
++            d.bytes += draft_head_bytes(g, ids.size(), head ? head->type : 46);
+         }
+     }
+     if (const TensorRef* t = read.pack.find("token_embd")) p.host.pinned += t->bytes;
+@@ -178,7 +180,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
+     // (the tier keeps it free), and the pool's first pages
+     c.kv_full = sz.pool;
+     c.kv_per_token = cell_bytes(g, kv, mtp);
+-    const core::ExpertTier::Reserve r = tier_reserve(g, sz, want, slot);
++    const core::ExpertTier::Reserve r = tier_reserve(g, sz, want, slot, PromptPath::generic_dense(read.pack));
+ 
+     model::TierAsk t;
+     for (const ExpertLayer& e : experts) t.blob.push_back(e.blob_bytes);
+diff --git a/src/models/mistral5/mistral5.cmake b/src/models/mistral5/mistral5.cmake
+index 028983135..552c5d240 100644
+--- a/src/models/mistral5/mistral5.cmake
++++ b/src/models/mistral5/mistral5.cmake
+@@ -14,7 +14,7 @@ add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mis
+ target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
+   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
+ target_link_libraries(model_mistral5 PUBLIC model tokenizer spec engine_session mistral5_kernels expert_tier tiers session_core kernels
+-  kernels_cpu prefill_mxfp8 core vision_core cublas_library ${_gpu_runtime_target})
++  kernels_cpu mmq prefill_mxfp8 core vision_core cublas_library ${_gpu_runtime_target})
+ 
+ if(BUILD_TESTING)
+   add_executable(mistral5_kernels_parity src/models/mistral5/kernels/kernels_parity.cpp
+diff --git a/src/models/mistral5/model.cpp b/src/models/mistral5/model.cpp
+index d905caed0..355242d50 100644
+--- a/src/models/mistral5/model.cpp
++++ b/src/models/mistral5/model.cpp
+@@ -24,6 +24,7 @@
+ #include "basalt/model/batch_rows.hpp"
+ #include "basalt/model/flag_defaults.hpp"
+ #include "basalt/models/vram_reserve.hpp"
++#include "basalt/prefill/moe_mmq.hpp"
+ #include "basalt/platform/file.hpp"
+ #include "basalt/program/flag_rules.hpp"
+ #include "basalt/spec/draft_vocab.hpp"
+@@ -58,9 +59,19 @@ constexpr float kLayerSlotWeights[29] = {1.412f, 1.412f, 1.412f, 1.265f, 1.353f,
+                                          0.941f, 0.735f, 0.794f, 0.794f, 0.824f, 0.824f, 0.971f, 1.059f, 1.9f};
+ constexpr int kTypeF32 = 0;
+ constexpr int kTypeBF16 = 30;
++constexpr int kTypeQ8_0 = 8;
+ constexpr int kTypeMxfp8 = 46;
+ 
+-uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
++uint64_t mx8_bytes(int type, int64_t rows, int64_t K) {
++    if (type == kTypeQ8_0) return (uint64_t) rows * (uint64_t) (K / 32) * 34;
++    if (type == kTypeMxfp8) return (uint64_t) rows * (uint64_t) (K / 128) * 132;
++    return (uint64_t) kernels::native_mmvq_weight_bytes(type, (int) K, (int) rows);
++}
++
++bool mx8_type_runnable(int type, int64_t rows) {
++    if (type == kTypeMxfp8 || type == kTypeQ8_0) return true;
++    return kernels::native_mmvq_supported(type) && prefill::mmq::supported(type) && prefill::mmq::fits(type, rows);
++}
+ 
+ }  // namespace
+ 
+@@ -87,11 +98,11 @@ uint64_t expert_slot(const std::vector<ExpertLayer>& layers) {
+     return slot;
+ }
+ 
+-core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, int64_t context, uint64_t slot) {
++core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, int64_t context, uint64_t slot, bool generic) {
+     core::ExpertTier::Reserve res;
+     res.copies = sizing.need - sizing.lendable;
+     // Prompt buffers for at least an 8K-row chunk and staging for a layer's two-ahead copies of off-card experts.
+-    res.homes = sizing.need + PromptPath::reserve_bytes(g, context);
++    res.homes = sizing.need + PromptPath::reserve_bytes(g, context, generic);
+     res.per_off = 2 * slot;
+     // attach() still needs the full sum for plan_ext(). On reclaim the session is already
+     // backed, so a copies-only tier needs just the module allowance above its free floor.
+@@ -143,11 +154,11 @@ std::string read_draft_ids(int V, std::vector<int32_t>& ids, std::string& path,
+     return "";
+ }
+ 
+-uint64_t draft_head_bytes(const Geometry& g, size_t ids) {
++uint64_t draft_head_bytes(const Geometry& g, size_t ids, int type) {
+     const int64_t rows = ids ? (int64_t) ids + kDraftCtxRows : (int64_t) g.n_vocab;
+     uint64_t sum = core::cuda_malloc_bytes(basalt::kernels::mx_screen_bytes((int) g.n_embd, rows));
+     if (ids)
+-        sum += core::cuda_malloc_bytes(mx8_bytes(rows, g.n_embd)) + core::cuda_malloc_bytes((uint64_t) rows * 4) +
++        sum += core::cuda_malloc_bytes(mx8_bytes(type, rows, g.n_embd)) + core::cuda_malloc_bytes((uint64_t) rows * 4) +
+                core::cuda_malloc_bytes((uint64_t) kDraftCtxRows * 4);
+     return sum;
+ }
+@@ -171,7 +182,7 @@ bool Mistral5Model::draft_vocab(std::string& err) {
+     dctx_.init(V, ids.data(), dbase_, kDraftCtxRows, kDraftCtxPromptRows);
+     ids.resize((size_t) (dbase_ + kDraftCtxRows), ids.back());
+     const int64_t n = (int64_t) ids.size(), K = head_.K;
+-    auto* w = static_cast<uint8_t*>(device_buf(mx8_bytes(n, K)));
++    auto* w = static_cast<uint8_t*>(device_buf(mx8_bytes(head_.type, n, K)));
+     auto* map = static_cast<int32_t*>(device_buf((uint64_t) n * 4));
+     if (!w || !map || cudaMemcpy(map, ids.data(), (size_t) n * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+         err = "out of device memory for the draft head";
+@@ -182,10 +193,10 @@ bool Mistral5Model::draft_vocab(std::string& err) {
+         err = "out of device memory for the draft head";
+         return false;
+     }
+-    dhead_ = {w, n, K};
++    dhead_ = {w, n, K, head_.type};
+     dmap_ = map;
+     basalt::log::info("basalt mistral5", "draft head: %lld of %d tokens (%s, %.0f MiB)", (long long) n, V, path.c_str(),
+-                      (double) mx8_bytes(n, K) / 1048576.0);
++                      (double) mx8_bytes(head_.type, n, K) / 1048576.0);
+     return true;
+ }
+ 
+@@ -197,7 +208,7 @@ void Mistral5Model::draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, vo
+     const int64_t at = dbase_ + dctx_.rows();
+     const std::vector<int32_t> ids = dctx_.take(prompt ? 1 : kDraftCtxMin, 1);
+     if (ids.empty()) return;
+-    const int64_t k = (int64_t) ids.size(), rb = (int64_t) mx8_bytes(1, head_.K);
++    const int64_t k = (int64_t) ids.size(), rb = (int64_t) mx8_bytes(head_.type, 1, head_.K);
+     const cudaStream_t s = (cudaStream_t) stream;
+     // the rows first, then the map: a draft read in between scores a token's row as its old token, some token's own row
+     // staged in page-locked memory at the rows' own offset, so the copy never holds the host back
+@@ -242,8 +253,21 @@ float* Mistral5Model::small(const std::string& name, uint64_t floats, core::Load
+ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m,
+                         std::string& err) {
+     const TensorRef* t = pack_.find(name);
+-    if (!t || t->type != kTypeMxfp8 || K % 128 || rows % 16 || t->bytes != mx8_bytes(rows, K)) {
+-        err = name + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
++    const bool classic = t && (t->type == kTypeMxfp8 || t->type == kTypeQ8_0);
++    bool ok = false;
++    std::string why;
++    if (t && rows % 16 == 0 && mx8_type_runnable(t->type, rows) &&
++        (classic ? K % (t->type == kTypeQ8_0 ? 32 : 128) == 0 : prefill::mmq::read_past_bytes(t->type, K) == 0)) {
++        try {
++            ok = t->bytes == mx8_bytes(t->type, rows, K);
++        } catch (const std::exception& e) {
++            why = e.what();
++        }
++    }
++    if (!ok) {
++        err = name + (t ? " has an unsupported dense type or shape [" + std::to_string(rows) + "][" + std::to_string(K) +
++                              "] (GGML type " + std::to_string(t->type) + (why.empty() ? ")" : ", " + why + ")")
++                        : " is missing");
+         return false;
+     }
+     void* p = device_buf(t->bytes);
+@@ -258,7 +282,7 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
+     it.dev = p;
+     it.device = device_;
+     reads.add(it);
+-    m = {static_cast<const uint8_t*>(p), rows, K};
++    m = {static_cast<const uint8_t*>(p), rows, K, t->type};
+     weight_bytes_ += t->bytes;
+     return true;
+ }
+@@ -420,14 +444,19 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
+             return fail(err);
+         mtp_ = true;
+         drafts_ = std::min({req.spec - 1, g.mtp_depth, kMaxDrafts});
+-        if (!draft_vocab(err)) return fail(err);
+-        // the drafts pick from the draft head through a 2-bit copy of its rows: the rows near the copy's best scored exactly
+-        const int64_t dv = dmap_ ? dhead_.rows : V;
+-        if (!basalt::kernels::mx_screen_supported((int) E) ||
+-            !(head_screen_ = (uint8_t*) device_buf(basalt::kernels::mx_screen_bytes((int) E, dv))))
+-            return fail("the draft head's 2-bit copy: " + std::to_string(basalt::kernels::mx_screen_bytes((int) E, dv) >> 20) + " MiB");
+-        basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
+-                          (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
++        if (head_.type == kTypeMxfp8) {
++            if (!draft_vocab(err)) return fail(err);
++            // the drafts pick from the draft head through a 2-bit copy of its rows: the rows near the copy's best scored exactly
++            const int64_t dv = dmap_ ? dhead_.rows : V;
++            if (!basalt::kernels::mx_screen_supported((int) E) ||
++                !(head_screen_ = (uint8_t*) device_buf(basalt::kernels::mx_screen_bytes((int) E, dv))))
++                return fail("the draft head's 2-bit copy: " + std::to_string(basalt::kernels::mx_screen_bytes((int) E, dv) >> 20) + " MiB");
++            basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
++                              (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
++        } else {
++            if (!draft_vocab_file().empty() && draft_vocab_file() != "none") return fail("--draft-vocab requires an MXFP8 draft head");
++            basalt::log::info("basalt mistral5", "draft head: the whole vocabulary in GGML type %d", head_.type);
++        }
+     }
+     for (const ExpertLayer& el : pack_.experts)
+         if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
+@@ -555,7 +584,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
+     }
+     core::PeerExperts::set_capacity(window_rows() * g.n_used);   // a second card takes a whole window's pairs in one launch
+     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
+-    const core::ExpertTier::Reserve res = tier_reserve(g, sizing, ctx_, slot);
++    const core::ExpertTier::Reserve res = tier_reserve(g, sizing, ctx_, slot, PromptPath::generic_dense(pack_));
+     if (!tier_->open(res, tier_rows_, reads, err)) return false;
+     stage_experts_ = g.n_expert;
+     return true;
+@@ -565,12 +594,12 @@ bool Mistral5Model::pack_paired_downs(std::string& err) {
+     if (slots_ > 1) return true;   // batch windows can exceed 32 rows; keep paired layout for solo windows
+     namespace mx = basalt::prefill::mxfp8;
+     auto fits = [](const Mx8& m) {
+-        if (!m.w || m.rows != 3072 || (m.K != 2048 && m.K != 4096 && m.K != 6144 && m.K != 12288)) return false;
++        if (!m.w || m.type != kTypeMxfp8 || m.rows != 3072 || (m.K != 2048 && m.K != 4096 && m.K != 6144 && m.K != 12288)) return false;
+         return mx::dense_paired_shape_fits(m.K, m.rows, m.w);
+     };
+     size_t max_b = 0;
+     auto check_m = [&](const Mx8& m) {
+-        if (fits(m)) max_b = std::max(max_b, mx8_bytes(m.rows, m.K));
++        if (fits(m)) max_b = std::max(max_b, mx8_bytes(m.type, m.rows, m.K));
+     };
+     for (const BlockWeights& b : blocks_) {
+         if (b.b.kind == Kind::Mlp) check_m(b.down);
+@@ -624,13 +653,14 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
+                 off += tier_->locate(l, e).dev == nullptr;
+             max_off = std::max(max_off, off);
+         }
+-        prompt_reserve_bytes_ = PromptPath::reserve_bytes(pack_.geo, ctx_) + 2ull * (uint64_t) max_off * stage_slot_;
++        prompt_reserve_bytes_ = PromptPath::reserve_bytes(pack_.geo, ctx_, PromptPath::generic_dense(pack_))
++                              + 2ull * (uint64_t) max_off * stage_slot_;
+         basalt::log::info("basalt mistral5", "prompt reserve: %.0f MiB free above the VRAM reserve (%d expert%s a layer staged)",
+                           (double) prompt_reserve_bytes_ / 1048576.0, max_off, max_off == 1 ? "" : "s");
+     }
+     (void) req;
+     if (dmap_) {   // the head's rows are on the card now
+-        kernels::gather_rows(head_.w, (int64_t) mx8_bytes(1, head_.K), dmap_, dhead_.rows, const_cast<uint8_t*>(dhead_.w), nullptr);
++        kernels::gather_rows(head_.w, (int64_t) mx8_bytes(head_.type, 1, head_.K), dmap_, dhead_.rows, const_cast<uint8_t*>(dhead_.w), nullptr);
+         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's rows did not copy"};
+     }
+     if (head_screen_) {   // the draft head is on the card now
+diff --git a/src/models/mistral5/model.hpp b/src/models/mistral5/model.hpp
+index f2dfaa1c9..e829c4434 100644
+--- a/src/models/mistral5/model.hpp
++++ b/src/models/mistral5/model.hpp
+@@ -33,10 +33,11 @@ constexpr int kMaxDrafts = 3;
+ // are given rows kDraftCtxMin at a time
+ constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin = 4;
+ 
+-/// An MXFP8 matrix (type 46) [rows][K] on the card.
++/// A dense matrix on the card: MXFP8 (type 46) or a GGML type runnable on both product paths, [rows][K].
+ struct Mx8 {
+     const uint8_t* w = nullptr;
+     int64_t rows = 0, K = 0;
++    int type = 46;         // the weights' ggml type: MXFP8, or IQ4_NL / Q8_0 / Q6_K
+     bool paired = false;
+ };
+ /// A BF16 matrix [rows][K] on the card.
+@@ -232,13 +233,13 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
+ /// The bytes of the largest expert slot (256-byte aligned) of the layers the tier holds.
+ uint64_t expert_slot(const std::vector<ExpertLayer>& layers);
+ /// The main card bytes each tier arrangement leaves free (core::ExpertTier::Reserve) for `sizing` at `context`.
+-core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, int64_t context, uint64_t slot);
++core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, int64_t context, uint64_t slot, bool generic);
+ /// The MTP head's draft-vocabulary token list (--draft-vocab FILE, else the shipped one; none or no list: empty, the whole
+ /// head), cut to a multiple of 16, with the list's `path` and a `note` on a list skipped. A non-empty return is the error.
+ std::string read_draft_ids(int n_vocab, std::vector<int32_t>& ids, std::string& path, std::string& note);
+ /// The device bytes the MTP head takes beside the weights: the draft head's rows, their map and the spare rows' staging
+ /// (`ids` tokens in the list, 0 for the whole head, which takes no rows of its own) and the 2-bit copy of its rows.
+-uint64_t draft_head_bytes(const Geometry& g, size_t ids);
++uint64_t draft_head_bytes(const Geometry& g, size_t ids, int type);
+ /// The dry run (--gpu-plan's memory section): the main card's start and, in gpu-mode peer, the experts' blocks on the others.
+ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
+ 
+diff --git a/src/models/mistral5/prompt.cpp b/src/models/mistral5/prompt.cpp
+index 2124e1d83..94312c832 100644
+--- a/src/models/mistral5/prompt.cpp
++++ b/src/models/mistral5/prompt.cpp
+@@ -11,6 +11,7 @@
+ #include "basalt/kernels/iq_kernels.hpp"
+ #include "basalt/kernels/router.hpp"
+ #include "basalt/log.hpp"
++#include "basalt/prefill/moe_mmq.hpp"
+ #include "basalt/prefill/moe_mxfp8.hpp"
+ #include "basalt/prefill/mx8_dense.hpp"
+ #include "models/mistral5/experts.hpp"
+@@ -19,33 +20,48 @@
+ #include <cublas_v2.h>
+ 
+ #include <algorithm>
++#include <numeric>
+ 
+ namespace basalt::models::mistral5 {
+ namespace bk = basalt::kernels;
+ namespace mx = basalt::prefill::mxfp8;
++namespace mmq = basalt::prefill::mmq;
+ 
+ namespace {
+ 
+ constexpr uint64_t kBlasWorkspace = 32ull << 20;
+ 
+-constexpr int kTypeMxfp4 = 39;
++constexpr int kTypeF32 = 0, kTypeBF16 = 30, kTypeMxfp4 = 39, kTypeMxfp8 = 46;
+ constexpr uint64_t kMiB = 1ull << 20;
+ constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the products' launch scratch
+ 
+ // A chunk's own bytes in a pass beside chunk 0: its streams and its rows.
+ uint64_t pass_row_bytes(const Geometry& g) { return (uint64_t) kStreams * g.n_embd * 4 + 2 * 4; }
+ 
++int64_t product_width(const Geometry& g, bool generic) {
++    if (generic) return std::max<int64_t>({g.n_ff, g.n_ff_exp, (int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd});
++    return std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);
++}
++
++int64_t intermediate_width(const Geometry& g) { return std::max<int64_t>(g.n_ff, g.n_ff_exp); }
++
+ // The prompt products run on one stream. A router's BF16 rows, the experts' latent planes and a
+ // dense product's input planes are never live together. Keep disjoint sizes for the tier budget.
+-size_t input_bytes(const Geometry& g, int64_t rows, bool share) {
+-    const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);
+-    const size_t dense = mx::act_bytes(rows, wide), latent = mx::act_bytes(rows, g.n_latent);
++size_t input_bytes(const Geometry& g, int64_t rows, bool share, bool generic = false) {
++    const int64_t wide = product_width(g, generic);
++    const size_t dense = generic ? std::max<size_t>(mmq::q8_bytes(rows, wide), mx::act_bytes(rows, wide)) : mx::act_bytes(rows, wide);
++    const size_t latent = mx::act_bytes(rows, g.n_latent);
+     const size_t bf = (size_t) rows * g.n_embd * sizeof(uint16_t);
+     return share ? std::max({dense, latent, bf}) : dense + latent + bf;
+ }
+-
+ }  // namespace
+ 
++bool PromptPath::generic_dense(const Pack& pack) {
++    for (const auto& entry : pack.tensors)
++        if (entry.second.type != kTypeF32 && entry.second.type != kTypeBF16 && entry.second.type != kTypeMxfp8) return true;
++    return false;
++}
++
+ static_assert(PromptPath::kMaxChunk == kGridRows, "a grid chunk is one chunk of the prompt path");
+ 
+ PromptPath::PromptPath(Mistral5Model& m) : m_(m), w_(std::make_unique<Work>()) {}
+@@ -144,25 +160,30 @@ bool PromptPath::init(std::string& err) {
+     }
+     blas_ = h;
+     cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
++    if (generic_dense(m_.pack())) mmq_ = std::make_unique<mmq::Context>();
+     return open_bounce(err);
+ }
+ 
+-// Placement budget before sharing buffers (the staging apart).
+-uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) {
++// Placement budget before sharing buffers (the staging apart). The pack's dense
++// format is explicit so static reservations and instance allocations share one calculation.
++uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows, bool generic) {
+     const int64_t R = rows, P = R * g.n_used;
+     uint64_t sum = prompt_work_bytes(g, rows, context, false);
+-    sum += input_bytes(g, R, false);
++    sum += input_bytes(g, R, false, generic);
++    if (generic) sum += (uint64_t) R * 4 + (uint64_t) R * intermediate_width(g) * 4;
+     sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
+     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
+     sum += kBlasWorkspace;
+     return sum + 32 * kMiB;   // the allocations' granules
+ }
+ 
+-uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context) {
+-    return buffer_bytes(g, context, kHomeChunk) + kMargin;
++uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context, bool generic) {
++    return buffer_bytes(g, context, kHomeChunk, generic) + kMargin;
+ }
+ 
+-uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows); }
++uint64_t PromptPath::work_bytes(int rows) const {
++    return buffer_bytes(m_.geo(), m_.context(), rows, generic_dense(m_.pack()));
++}
+ 
+ void* PromptBuffers::take(size_t bytes, bool& ok) {
+     if (!ok) return nullptr;
+@@ -176,6 +197,7 @@ void* PromptBuffers::take(size_t bytes, bool& ok) {
+ cudaError_t PromptPath::alloc_all() {
+     const Geometry& g = m_.geo();
+     const int64_t R = rows_, P = R * g.n_used;
++    const bool generic = generic_dense(m_.pack());
+     // When both fit in the loan, put work at the deep end. The first layers have many
+     // copies there and we can read them before work starts. On a smaller loan take staging first.
+     const size_t bytes = staging_bytes();   // includes a zeroed page past the last blob
+@@ -191,16 +213,24 @@ cudaError_t PromptPath::alloc_all() {
+     // writing the update use xa beyond the scan output (attention has finished reading xa).
+     const int64_t width = std::max<int64_t>(g.n_embd, (int64_t) g.n_head * g.head_dim);
+     const size_t half = (size_t) R * g.n_embd * sizeof(uint16_t);
+-    if (ok && w_->latn == w_->xr && 2 * g.gdp.out_cols() <= g.n_embd && mx::act_bytes(R, width) <= half &&
+-        input_bytes(g, R, true) <= 2 * half) {
++    if (ok && !generic && w_->latn == w_->xr && 2 * g.gdp.out_cols() <= g.n_embd && mx::act_bytes(R, width) <= half &&
++        input_bytes(g, R, true, generic) <= 2 * half) {
+         route_act_ = reinterpret_cast<uint16_t*>(w_->routed);
+         act_ = reinterpret_cast<uint16_t*>(w_->upd);
+         out_act_ = reinterpret_cast<uint16_t*>(w_->xa) + R * g.n_embd;
+     } else {
+-        route_act_ = act_ = out_act_ = (uint16_t*) a(input_bytes(g, R, true));
++        route_act_ = act_ = out_act_ = (uint16_t*) a(input_bytes(g, R, true, generic));
+     }
+     bounds1_ = (int32_t*) a(8);
+     blk1_ = (int32_t*) a(8);
++    iota_ = nullptr;
++    h_ = nullptr;
++    h_cap_ = 0;
++    if (generic) {
++        iota_ = (int32_t*) a((size_t) R * 4);
++        h_cap_ = R * intermediate_width(g);
++        h_ = (float*) a((size_t) h_cap_ * 4);
++    }
+     eb_.sort_scr = a(bk::moe_sort_scratch((int) P, g.n_expert));
+     eb_.bounds = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
+     eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4), eb_.exp = (int32_t*) a((size_t) P * 4);
+@@ -213,6 +243,12 @@ cudaError_t PromptPath::alloc_all() {
+         const cudaError_t status = cudaGetLastError();
+         return status == cudaSuccess ? cudaErrorUnknown : status;
+     }
++    if (generic) {
++        std::vector<int32_t> iota((size_t) R);
++        std::iota(iota.begin(), iota.end(), 0);
++        if (const cudaError_t status = cudaMemcpy(iota_, iota.data(), iota.size() * 4, cudaMemcpyHostToDevice); status != cudaSuccess)
++            return status;
++    }
+     plan_rows_ = 0;
+     return staging_ ? cudaMemsetAsync(staging_, 0, bytes, copy_) : cudaSuccess;
+ }
+@@ -231,6 +267,10 @@ void PromptPath::free_all() {
+     pass_streams_.clear();
+     pass_io_.clear();
+     hold_ = false;
++    iota_ = nullptr;
++    h_ = nullptr;
++    h_cap_ = 0;
++    plan_rows_ = 0;
+ }
+ 
+ int PromptPath::pass_limit() const { return kPassChunks; }
+@@ -275,8 +315,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
+     // the room: the buffers, and two layers' staging of the experts off the card, which grows as the tier lends
+     uint64_t own = work_bytes(rows_) + kMargin;
+     const auto savings = [&] {
+-        const uint64_t budget = prompt_work_bytes(g, rows_, m_.context(), false) + input_bytes(g, rows_, false);
+-        const uint64_t used = prompt_work_bytes(g, rows_, m_.context(), true) + input_bytes(g, rows_, true);
++        const bool generic = generic_dense(m_.pack());
++        const uint64_t budget = prompt_work_bytes(g, rows_, m_.context(), false) + input_bytes(g, rows_, false, generic);
++        const uint64_t used = prompt_work_bytes(g, rows_, m_.context(), true) + input_bytes(g, rows_, true, generic);
+         return budget > used ? budget - used : 0;
+     };
+     const int staged_layers = tier->peers().empty() ? 4 : 2;
+@@ -624,6 +665,7 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
+ }
+ 
+ void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
++    if (m.type != kTypeMxfp8) return mmq_rows(m, x, rows, y, st);
+     void* planes = y == w_->upd ? out_act_ : act_;
+     if (x) mx::quantize_tokens(x, rows, m.K, m.K, planes, st);
+     mx8_planes(m, planes, rows, y, st);
+@@ -655,7 +697,39 @@ void PromptPath::mx8_planes(const Mx8& m, const void* planes, int rows, float* y
+     mx::run(p, st);
+ }
+ 
+-void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st) {
++// A GGML dense format (IQ4_NL, Q8_0, Q6_K) on the MMQ kernels, its activations rounded to q8_1.
++void PromptPath::mmq_rows(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
++    if (!x) throw std::runtime_error("mistral5 prompt: a GGML dense product needs its FP32 input");
++    if (!mmq_) throw std::runtime_error("mistral5 prompt: no MMQ context for this pack");
++    if (loaded_.insert({m.type, m.rows}).second) mmq::load(m.type, m.rows);
++    const int32_t b[2] = {0, rows};
++    cudaMemcpyAsync(bounds1_, b, 8, cudaMemcpyHostToDevice, st);   // pageable: copied before the call returns
++    mmq::quantize(x, nullptr, act_, m.type, m.K, m.K, rows, st);
++    mmq::Product p;
++    p.w = m.w;
++    p.type = m.type;
++    p.w_rows = m.rows;
++    p.w_cols = m.K;
++    p.expert_bytes = 0;
++    p.n = 1;
++    p.xq = act_;
++    p.bounds = bounds1_;
++    p.ids = iota_;
++    p.total_rows = rows;
++    p.max_rows = rows;
++    p.dst = y;
++    p.ld_dst = m.rows;
++    mmq_->run(p, st);
++}
++
++void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st, const float* x) {
++    if (up.type != kTypeMxfp8 || down.type != kTypeMxfp8) {
++        if ((int64_t) rows * up.rows > h_cap_) throw std::runtime_error("mistral5 prompt mlp: intermediate rows exceed the buffer");
++        mx8(up, x, rows, h_, st);
++        relu2(h_, h_, (int64_t) rows * up.rows, m_.geo().clamp, st);
++        mx8(down, h_, rows, y, st);
++        return;
++    }
+     if (!up.paired && mx::dense_relu2_fits(up.K, up.w, up.rows, eb_.xq_h)) {
+         mx::dense_relu2_mxfp8(up.w, up.rows, up.K, input_planes(), rows, m_.geo().clamp, eb_.xq_h, st);
+     } else {
+diff --git a/src/models/mistral5/prompt.hpp b/src/models/mistral5/prompt.hpp
+index cb64b7da1..c525edefd 100644
+--- a/src/models/mistral5/prompt.hpp
++++ b/src/models/mistral5/prompt.hpp
+@@ -6,7 +6,8 @@
+ // card's from the tier, the others copied from the RAM tier into two alternating staging buffers. The squared ReLU of the MLPs
+ // and the routed experts runs in the up product's epilogue, which writes the down product's MXFP8 rows. The path's
+ // buffers and the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and given back
+-// when the conversation decodes again (end).
++// when the conversation decodes again (end). Generic GGML dense projections use prefill/moe_mmq.hpp and keep their MLP
++// intermediate rows in FP32.
+ #pragma once
+ 
+ #include "models/mistral5/model.hpp"
+@@ -15,7 +16,9 @@
+ 
+ #include <cstdint>
+ #include <memory>
++#include <set>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ #include "basalt/prefill/moe_mxfp8.hpp"
+@@ -24,6 +27,10 @@ namespace basalt::kernels {
+ struct RouterArgs;
+ }
+ 
++namespace basalt::prefill::mmq {
++class Context;
++}
++
+ namespace basalt::models::mistral5 {
+ 
+ class Session;
+@@ -66,10 +73,13 @@ public:
+     bool init(std::string& err);
+     /// The device bytes it keeps for good (the rest is borrowed while prompts are read).
+     static uint64_t bytes(const Geometry&, int64_t) { return 0; }
++    /// Whether this pack needs the generic GGML dense product path and its additional buffers.
++    static bool generic_dense(const Pack& pack);
+     /// The device bytes of the prompt path's work buffers for a chunk of `rows` rows, beside its margin.
+-    static uint64_t buffer_bytes(const Geometry& g, int64_t context, int rows);
++    /// `generic` is explicit: static reservations and instance allocations must use the same pack format.
++    static uint64_t buffer_bytes(const Geometry& g, int64_t context, int rows, bool generic);
+     /// The free device bytes held for at least kHomeChunk rows' buffers and margin (wider chunks use extra room).
+-    static uint64_t reserve_bytes(const Geometry& g, int64_t context);
++    static uint64_t reserve_bytes(const Geometry& g, int64_t context, bool generic);
+ 
+     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
+     /// staging open and the experts' tables are written. Nothing when already begun with buffers that wide.
+@@ -100,15 +110,16 @@ public:
+     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
+     /// Prepare the staging buffers for a pass.
+     void start(cudaStream_t st);
+-    /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores. Null x uses input_planes().
++    /// y [rows][m.rows] = x [rows][m.K] . m^T on the product path of the matrix's format. Null x uses input_planes().
+     void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
+     /// A GDP read leaves both products' inputs in xa, each rounded from the same normed value.
+     void gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, float* proj, float* ab, int64_t ld, cudaStream_t st);
+     /// A preceding kernel can write the next product's MXFP8 activation planes directly.
+     void* input_planes() { return out_act_; }
+-    /// y [rows][down.rows] = relu2(x . up^T) . down^T (the squared ReLU with the model's soft clamp): H goes from the up
+-    /// product's epilogue to MXFP8 planes, never to FP32 rows.
+-    void mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st);
++    /// y [rows][down.rows] = relu2(x . up^T) . down^T (the squared ReLU with the model's soft clamp). Two MXFP8 products
++    /// fuse the activation into the up product's epilogue (using input_planes() when x is null); another format keeps
++    /// its FP32 intermediate rows in h_.
++    void mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st, const float* x = nullptr);
+     /// y [rows][ld_y] = x [rows][K] . w^T (w BF16 [n_out][K], K at most the model width) on the BF16 tensor cores.
+     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y, cudaStream_t st);
+     /// The router and the latent projection of the rows' normed inputs `x` [rows][n_embd]: x rounded to BF16 once for
+@@ -124,6 +135,7 @@ public:
+                             uint32_t*& k_panels, float*& q_panels, cudaStream_t st);
+ 
+ private:
++    void mmq_rows(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
+     void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st);
+     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y,
+                  bool accumulate, cudaStream_t st);
+@@ -137,6 +149,8 @@ private:
+ 
+     Mistral5Model& m_;
+     std::unique_ptr<Work> w_;
++    std::unique_ptr<prefill::mmq::Context> mmq_;
++    std::set<std::pair<int, int64_t>> loaded_;
+     cudaStream_t copy_ = nullptr;
+     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
+     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
+@@ -149,6 +163,9 @@ private:
+     int plan_rows_ = 0;
+     // Conversion scratch before the routed output, before the mixer update and beside the scan output.
+     uint16_t *route_act_ = nullptr, *act_ = nullptr, *out_act_ = nullptr;
++    int32_t* iota_ = nullptr;                        // identity rows of a generic MMQ product
++    float* h_ = nullptr;                             // a generic MLP's FP32 intermediate rows
++    int64_t h_cap_ = 0;                              // floats h_ holds
+     void* blas_ = nullptr;                           // cublasHandle_t
+     void* blas_ws_ = nullptr;
+     ExpertBufs eb_;
+diff --git a/src/models/mistral5/session_forward.cpp b/src/models/mistral5/session_forward.cpp
+index ad0e7a4e5..f7eee4e95 100644
+--- a/src/models/mistral5/session_forward.cpp
++++ b/src/models/mistral5/session_forward.cpp
+@@ -107,7 +107,26 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y) {
+         prompt_->mx8(m, x, rows, y, stream_);
+         return;
+     }
++    if (m.type == 8 && rows > 8) {   // native_q8_0_mmvq takes at most 8 columns a call
++        const int K = (int) m.K;
++        const size_t xq_stride = bk::native_q8_1_bytes(K, 1);
++        for (int r0 = 0; r0 < rows; r0 += 8) {
++            const int n = std::min(8, rows - r0);
++            char* xq = (char*) w.xq + (size_t) r0 * xq_stride;
++            if (x) bk::native_quantize_q8_1(x + (size_t) r0 * K, xq, K, n, stream_);
++            bk::native_q8_0_mmvq(m.w, xq, y + (size_t) r0 * m.rows, K, (int) m.rows, n, stream_);
++        }
++        return;
++    }
+     if (x) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
++    if (m.type == 8) {
++        bk::native_q8_0_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
++        return;
++    }
++    if (m.type != 46) {
++        bk::native_mmvq(m.type, m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
++        return;
++    }
+     if (rows == 32 && bk::native_mxfp8_full32(m.w, w.xq, y, (int) m.K, (int) m.rows, m.paired, w.scores,
+                                               (size_t) w.score_cap * sizeof(float), stream_))
+         return;
+@@ -144,7 +163,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
+     const int stride = rows > kRows ? kSoloRows : kRows;
+     float* ab = window && !batch ? rec_ab_ + (size_t) b.state * stride * abw : w.ab;
+     const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();   // a prompt slice's rows keep their inner products after the decays
+-    if (w.prompt_rows(rows)) {
++    if (w.prompt_rows(rows) && b.gdp.in.type == 46) {
+         prompt_->gdp_input(b.gdp, reinterpret_cast<const uint16_t*>(w.xa), rows, w.proj, ab, lab, stream_);
+     } else {
+         mx8(w, b.gdp.in, xq ? nullptr : w.xa, rows, w.proj);
+@@ -173,9 +192,11 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
+         gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
+     }
+     const bool chunk = w.prompt_rows(rows);
+-    gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, nullptr,
+-                  chunk ? prompt_->input_planes() : w.xq, chunk ? GdpCodes::MXFP8 : GdpCodes::Q8_1, stream_);
+-    mx8(w, b.gdp.out, nullptr, rows, w.upd);
++    const bool mx_chunk = chunk && b.gdp.out.type == 46;
++    gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, mx_chunk ? nullptr : (chunk ? w.go : nullptr),
++                  mx_chunk ? prompt_->input_planes() : (chunk ? nullptr : w.xq),
++                  mx_chunk ? GdpCodes::MXFP8 : GdpCodes::Q8_1, stream_);
++    mx8(w, b.gdp.out, mx_chunk ? nullptr : (chunk ? w.go : nullptr), rows, w.upd);
+ }
+ 
+ const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
+@@ -375,7 +396,7 @@ void Session::glu(Work& w, float* h, int64_t n) {
+ }
+ 
+ void Session::window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool xq) {
+-    if (!up.paired && rows <= 16 && up.K % 128 == 0 && up.rows % 16 == 0) {
++    if (up.type == 46 && down.type == 46 && !up.paired && rows <= 16 && up.K % 128 == 0 && up.rows % 16 == 0) {
+         if (!xq) bk::native_quantize_q8_1(w.xf, w.xq, (int) up.K, rows, stream_);
+         bk::native_mxfp8_mmvq_relu2_q8_1(up.w, w.xq, w.ffh, (int) up.K, (int) up.rows, rows, g_.clamp, stream_);
+         if (down.paired) bk::native_mxfp8_paired_mmvq(down.w, w.ffh, w.upd, (int) down.K, rows, stream_);
+@@ -410,9 +431,12 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
+         if (xq) {
+             step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
+             window_mlp(w, up, down, rows, true);
+-        } else {
++        } else if (up.type == 46 && down.type == 46) {
+             step({b.ffn.read, b.ffn_norm, nullptr, nullptr, prompt_->input_planes()}, {}, 1);
+             prompt_->mlp(up, down, rows, w.upd, stream_);
++        } else {
++            step({b.ffn.read, b.ffn_norm, w.xf, nullptr}, {}, 1);
++            prompt_->mlp(up, down, rows, w.upd, stream_, w.xf);
+         }
+     };
+     const auto& blocks = m_.blocks();
+@@ -438,7 +462,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
+             moe_finish(w, b.moe, rows, true, w.routed, &warm);
+         };
+         StreamRead attn{b.attn.read, b.attn_norm, w.xa, xq};
+-        if (!fork && b.b.kind == Kind::Gdp) {
++        if (!fork && b.b.kind == Kind::Gdp && b.gdp.in.type == 46) {
+             // Both projections read after the routed branch has used the prompt's own input planes.
+             // The BF16 rows and the MXFP8 planes (33 bytes per 32 values) fit in the FP32 rows.
+             attn.out = nullptr;
+diff --git a/src/models/mistral5/session_mtp.cpp b/src/models/mistral5/session_mtp.cpp
+index 7c6a99c8e..9da2794d1 100644
+--- a/src/models/mistral5/session_mtp.cpp
++++ b/src/models/mistral5/session_mtp.cpp
+@@ -183,9 +183,18 @@ void Session::draft_chain(int j0, int j1, int64_t keys) {
+         // map (as sample_greedy_top_prob leaves it), else its log probability (as row_logprobs)
+         const Mx8& head = m_.draft_head();
+         float* lp = ds_.lp + (size_t) j * bk::kLogprobStride;
+-        bk::native_quantize_q8_1(w.hn, w.xq, E, 1, stream_);
+-        bk::mx_screen_top1(m_.head_screen(), head.w, w.xq, E, head.rows, m_.draft_map(), ds_.screen, ds_.io + kMaxDrafts + 1 + j,
+-                           m_.draft_map() ? lp : nullptr, m_.draft_map() ? nullptr : lp, stream_);
++        if (head.type == 46 && m_.head_screen()) {
++            bk::native_quantize_q8_1(w.hn, w.xq, E, 1, stream_);
++            bk::mx_screen_top1(m_.head_screen(), head.w, w.xq, E, head.rows, m_.draft_map(), ds_.screen,
++                               ds_.io + kMaxDrafts + 1 + j, m_.draft_map() ? lp : nullptr, m_.draft_map() ? nullptr : lp, stream_);
++        } else {
++            mx8(w, head, w.hn, 1, ds_.logits);
++            bk::SamplerParams greedy;
++            greedy.greedy = true;
++            greedy.temperature = 0.f;
++            bk::sample_tokens(ds_.logits, 1, (int) head.rows, nullptr, 0, greedy, ds_.io + kMaxDrafts + 1 + j, stream_);
++            bk::row_logprobs(ds_.logits, 1, (int) head.rows, ds_.io + kMaxDrafts + 1 + j, 0, lp, ds_.lp_scr, stream_);
++        }
+     }
+ }
+ 
+diff --git a/tools/convert/checkpoint_mistral5.py b/tools/convert/checkpoint_mistral5.py
+index bb024e751..a7673e002 100644
+--- a/tools/convert/checkpoint_mistral5.py
++++ b/tools/convert/checkpoint_mistral5.py
+@@ -45,7 +45,7 @@ from model_file import TENSOR_ALIGN, Stream  # noqa: E402
+ 
+ ARCH = "mistral5"
+ MXFP4, MXFP8 = 39, 46
+-TYPE_ID = {"F32": 0, "BF16": 30, "MXFP4": 39, "MXFP8": 46}
++TYPE_ID = {"F32": 0, "Q8_0": 8, "BF16": 30, "MXFP4": 39, "MXFP8": 46, "IQ4_NL": 20, "Q6_K": 14}
+ EXPERTS_PER_JOB = 16
+ ROWS_PER_JOB = 2048
+ N_SPECIAL = 1000
+@@ -221,8 +221,12 @@ def _bf16_raw(ck, name, shape=None):
+ class Plan:
+     """The gguf section: (name, type, shape [rows, cols] or [n], byte producer)."""
+ 
+-    def __init__(self, ck: Checkpoint, g: Geometry, vision: bool):
++    def __init__(self, ck: Checkpoint, g: Geometry, vision: bool, dense_q8: bool = False, dense_q: str = ""):
+         self.ck, self.g = ck, g
++        # the dense projections' format: MXFP8 (default), or the ggml type of --dense-q / --dense-q8-0
++        self.dense_q = dense_q or ("Q8_0" if dense_q8 else "MXFP8")
++        if self.dense_q not in ("MXFP8", "Q8_0", "IQ4_NL", "Q6_K"):
++            raise S.ConvertError(f"unsupported dense format {self.dense_q}")
+         self.items: list[tuple[str, str, list[int], object, str]] = []
+         H = g.n_embd
+         conv_q, conv_k, conv_v = g.gdp_heads * g.gdp_k, g.gdp_heads * g.gdp_n * g.gdp_k, g.gdp_heads * g.gdp_n * g.gdp_v
+@@ -303,11 +307,19 @@ class Plan:
+         self.add(name, "F32", [sum(rows), k], lambda: b"".join(_f32(self.ck, s) for s in srcs), "f32")
+ 
+     def mx(self, name, srcs, rows, cols, own=False):
+-        """MXFP8 from BF16: the release's qscale_weight when it has one (own=False), else the computed scales."""
++        """Dense projections in the plan's format: MXFP8 from BF16 (the release's qscale_weight when it has one,
++        own=False, else the computed scales), or the ggml type of --dense-q (Q8_0, IQ4_NL, Q6_K) rounded once from BF16."""
++        kind = {"MXFP8": "mx", "Q8_0": "q8", "IQ4_NL": "iq4nl", "Q6_K": "q6k"}[self.dense_q]
++        block = 128 if kind == "mx" else (256 if kind == "q6k" else 32)
++        if cols % block:
++            raise S.ConvertError(f"{name}: {cols} columns cannot be {self.dense_q}")
+         for s, r in zip(srcs, rows):
+             self.ck.need(s, "BF16", [r, cols])
+-            if not own:
++            if kind == "mx" and not own:
+                 self.ck.need(s.replace(".weight", ".qscale_weight"), "F32", [r, cols // 32])
++        if kind != "mx":
++            self.add(name, self.dense_q, [sum(rows), cols], (kind, srcs, rows, cols), self.dense_q.lower())
++            return
+         self.add(name, "MXFP8", [sum(rows), cols], ("mx", srcs, rows, cols, own),
+                  "mxfp8_own" if own else "mxfp8_release")
+ 
+@@ -363,9 +375,16 @@ class Plan:
+     @staticmethod
+     def type_bytes(type_name, shape):
+         n = int(np.prod(shape))
+-        return {"F32": 4 * n, "BF16": 2 * n, "MXFP8": n // 128 * 132}[type_name]
++        return {"F32": 4 * n, "BF16": 2 * n, "MXFP8": n // 128 * 132, "Q8_0": n // 32 * 34,
++                "IQ4_NL": n // 32 * 18, "Q6_K": n // 256 * 210}[type_name]
+ 
+     def mx_jobs(self, spec):
++        if spec[0] in ("q8", "iq4nl", "q6k"):
++            kind, srcs, rows, cols = spec
++            for s, r in zip(srcs, rows):
++                for r0 in range(0, r, ROWS_PER_JOB):
++                    yield (kind, self.ck.t[s], r0, min(r, r0 + ROWS_PER_JOB), cols)
++            return
+         _, srcs, rows, cols, own = spec
+         for s, r in zip(srcs, rows):
+             for r0 in range(0, r, ROWS_PER_JOB):
+@@ -409,6 +428,12 @@ def _job(args):
+             return mxfp8_scaled(w, s)
+         except S.ConvertError as e:
+             return str(e)
++    if kind in ("q8", "iq4nl", "q6k"):
++        _, (wp, woff, _, _, _), r0, r1, cols = args
++        w = bf16_to_f32(_pread(wp, woff + r0 * cols * 2, (r1 - r0) * cols * 2), [r1 - r0, cols])
++        if not np.isfinite(w).all():
++            return "a non-finite weight"
++        return {"q8": S.q8_0, "iq4nl": S.iq4_nl, "q6k": S.q6_k}[kind](w)
+     return f"unknown job {kind}"
+ 
+ 
+@@ -598,7 +623,7 @@ def build(a, Job, fingerprint, die) -> None:
+     try:
+         ck = Checkpoint(a.checkpoint)
+         g = Geometry(ck.params)
+-        plan = Plan(ck, g, vision)
++        plan = Plan(ck, g, vision, dense_q8=a.dense_q8_0, dense_q=getattr(a, "dense_q", "") or "")
+         experts = Experts(ck, g)
+         name = a.name or "Mistral-5-Nano-Preview MXFP4"
+         kv = model_kv(ck, g, name, vision)
+@@ -663,6 +688,17 @@ def build(a, Job, fingerprint, die) -> None:
+                     "mxfp8_own": "BF16 rounded once to E4M3 under the smallest power-of-two block-32 scale",
+                 },
+             }
++            if plan.dense_q != "MXFP8":
++                meta["checkpoint"].pop("mxfp8_release", None)
++                meta["checkpoint"].pop("mxfp8_own", None)
++                meta["checkpoint"][plan.dense_q.lower()] = {
++                    "Q8_0": ("BF16 rounded once with ggml reference rounding, blocks of 32 "
++                             "(fp16 d = amax / 127), in place of MXFP8"),
++                    "IQ4_NL": ("BF16 rounded once with ggml quantize_iq4_nl, blocks of 32 (4-bit nonlinear codes, "
++                               "fp16 d = amax / max|kvalues|), in place of MXFP8"),
++                    "Q6_K": ("BF16 rounded once with ggml quantize_q6_K, super-blocks of 256 (6-bit codes, "
++                             "fp16 scales), in place of MXFP8"),
++                }[plan.dense_q]
+             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+         w.close()
+         ok = True
+diff --git a/tools/convert/convert.py b/tools/convert/convert.py
+index 614b894bc..d3b62bccd 100644
+--- a/tools/convert/convert.py
++++ b/tools/convert/convert.py
+@@ -663,7 +663,11 @@ def main():
+                     help="an NVFP4, FP4-Local, or ERNIE-5.5 safetensors checkpoint: with --sections-from, the language model is read from it; "
+                          "with --requant-dense-q6k, the BF16 projections; alone, a whole qwen35, inkling2, or ernie55 pack")
+     ap.add_argument("--dense-q8-0", action="store_true",
+-                    help="with --sections-from and --checkpoint or --exl3: Q8_0 projections instead of Q6_K")
++                    help="with --sections-from and --checkpoint or --exl3: Q8_0 projections instead of Q6_K; "
++                         "with a Mistral 5 --checkpoint: instead of MXFP8")
++    ap.add_argument("--dense-q", choices=("IQ4_NL", "Q6_K"), metavar="TYPE",
++                    help="with a Mistral 5 --checkpoint: the dense projections as IQ4_NL (4-bit) or Q6_K (6-bit) "
++                         "instead of MXFP8 (fewer bytes per token at decode)")
+     ap.add_argument("--stream-shards", action="store_true",
+                     help="with a DeepSeek-V4.1 --checkpoint: shards arrive in file order and are deleted once used")
+     ap.add_argument("--exl3", metavar="DIR",
+@@ -694,6 +698,23 @@ def main():
+     ap.add_argument("--dry-run", action="store_true",
+                     help="with --gguf (except inkling2): print every section's offset and size without writing the output pack")
+     a = ap.parse_args()
++    if a.dense_q8_0 and a.dense_q:
++        ap.error("--dense-q8-0 and --dense-q are mutually exclusive")
++    if a.dense_q:
++        m5n_dense = bool(a.checkpoint and Path(a.checkpoint).is_dir()
++                         and (Path(a.checkpoint) / "params.json").is_file()
++                         and (Path(a.checkpoint) / "tekken.json").is_file())
++        other_operation = bool(
++            a.sections_from or a.gguf or a.mmproj or a.hf_dir or a.verify or a.dspark or a.dfly
++            or a.experts_mxfp8 or a.nvfp4 or a.dense_q6k or a.into or a.undo_dir or a.roll_back
++            or a.mtp_source or a.mtp_dense or a.draft_vocab or a.compat_bf16 or a.expert_stats
++            or a.expert_device != "cpu" or a.expert_batch != 32 or a.dense_i8 or a.head_i8 or a.hc_fp8
++            or a.one_copy or a.mtp or a.splice or a.dense_i8_scale != "fp32" or a.ple_q
++            or a.requant_dense_q6k or a.stream_shards or a.exl3 or a.chat_template or a.ngram_from_base
++            or a.drafter or a.dmtp or a.dflash2 or a.trunk or a.head or a.mlp_nvfp4 or a.dry_run)
++        if not m5n_dense or other_operation:
++            ap.error("--dense-q takes only a Mistral 5 --checkpoint, --out, --name, --no-vision, --workers, "
++                     "--max-part-gb and --force")
+     if a.max_part_gb <= 0:
+         ap.error("--max-part-gb must be above 0")
+     global _PART_CUT
+@@ -847,11 +868,14 @@ def main():
+         ap.error("--dense-i8 goes with a qwen4 --checkpoint")
+     if a.checkpoint:
+         qwen4 = Path(a.checkpoint).is_dir() and checkpoint_model_type(Path(a.checkpoint)) in Q4.TEXT_TYPES
+-        if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or (a.dense_q8_0 and not qwen4) \
++        m5n = Path(a.checkpoint).is_dir() and (Path(a.checkpoint) / "params.json").is_file() \
++            and (Path(a.checkpoint) / "tekken.json").is_file()
++        if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or (a.dense_q8_0 and not (qwen4 or m5n)) \
+                 or a.stream_shards or a.dry_run:
+             ap.error("--checkpoint without --sections-from takes only --out, --name, --drafter, --dflash2, --head, "
+                      "--experts-mxfp8, --mlp-nvfp4, --workers and --force (a Qwen4 checkpoint also --dense-q8-0, "
+-                     "--ple-q, --head-i8, --expert-stats and the --dense-i8 options)")
++                     "--ple-q, --head-i8, --expert-stats and the --dense-i8 options; a Mistral 5 checkpoint "
++                     "also --dense-q8-0 and --dense-q)")
+         if a.head_i8 and not qwen4:
+             ap.error("--head-i8 goes with a Qwen4 --checkpoint")
+         if a.drafter and not Path(a.drafter).is_dir():
+diff --git a/tools/convert/test_checkpoint_mistral5.py b/tools/convert/test_checkpoint_mistral5.py
+index 2516a9083..6d74743e6 100644
+--- a/tools/convert/test_checkpoint_mistral5.py
++++ b/tools/convert/test_checkpoint_mistral5.py
+@@ -202,6 +202,71 @@ class TestMistral5Pack(unittest.TestCase):
+         got = mf.read("gguf")[off:off + len(want)]
+         self.assertEqual(got, want)
+ 
++    def test_dense_job_formats(self):
++        """Each dispatch emits the reference codec's exact bytes and the planned size."""
++        w = np.random.default_rng(19).normal(0, 0.02, size=(2, 256)).astype(np.float32)
++        raw = bf16(w).tobytes()
++        path = pathlib.Path(self.td.name) / "dense-bf16.raw"
++        path.write_bytes(raw)
++        for kind, type_name, quant in (("q8", "Q8_0", S.q8_0), ("iq4nl", "IQ4_NL", S.iq4_nl), ("q6k", "Q6_K", S.q6_k)):
++            with self.subTest(kind=kind):
++                got = M._job((kind, (str(path), 0, None, w.shape, None), 0, w.shape[0], w.shape[1]))
++                self.assertIsInstance(got, bytes, got)
++                self.assertEqual(got, quant(M.bf16_to_f32(raw, w.shape)))
++                self.assertEqual(len(got), M.Plan.type_bytes(type_name, w.shape))
++
++    def test_dense_q8_and_iq4_packs_verify(self):
++        """The CLI, tensor table, quantized bytes and read-back all agree for the 32-column formats."""
++        ck = M.Checkpoint(self.root)
++        w = ck.values("layers.1.attention.wo.weight")
++        for label, extra, type_name, type_id, quant in (
++                ("q8", ("--dense-q8-0",), "Q8_0", 8, S.q8_0),
++                ("iq4", ("--dense-q", "IQ4_NL"), "IQ4_NL", 20, S.iq4_nl)):
++            with self.subTest(label=label):
++                out = pathlib.Path(self.td.name) / f"{label}.basalt"
++                proc = convert(self.root, out, *extra)
++                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
++                mf = ModelFile(str(out))
++                meta = json.loads(mf.read("meta"))
++                for name in ("blk.0.gdp_in", "blk.1.attn_qkv", "blk.1.attn_out", "output"):
++                    self.assertEqual((meta["tensors"][name]["type"], meta["tensors"][name]["type_id"]),
++                                     (type_name, type_id), name)
++                t = meta["tensors"]["blk.1.attn_out"]
++                want = quant(w)
++                self.assertEqual(t["bytes"], len(want))
++                self.assertEqual(mf.read("gguf")[t["offset"]:t["offset"] + len(want)], want)
++                verified = verify(out, self.root)
++                self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
++
++    def test_dense_q6_rejects_a_partial_superblock(self):
++        out = pathlib.Path(self.td.name) / "q6-partial.basalt"
++        proc = convert(self.root, out, "--dense-q", "Q6_K")
++        self.assertNotEqual(proc.returncode, 0)
++        self.assertIn("cannot be Q6_K", proc.stdout + proc.stderr)
++
++    def test_dense_format_options_are_mutually_exclusive(self):
++        out = pathlib.Path(self.td.name) / "contradictory.basalt"
++        proc = convert(self.root, out, "--dense-q8-0", "--dense-q", "IQ4_NL")
++        self.assertNotEqual(proc.returncode, 0)
++        self.assertIn("mutually exclusive", proc.stdout + proc.stderr)
++
++    def test_dense_q_rejects_other_operations(self):
++        """An option the Mistral 5 builder does not read is refused before any conversion path returns."""
++        for label, extra in (("sections", ("--sections-from", str(self.out))),
++                             ("requant", ("--requant-dense-q6k", str(self.out)))):
++            with self.subTest(label=label):
++                out = pathlib.Path(self.td.name) / f"dense-q-{label}.basalt"
++                proc = convert(self.root, out, "--dense-q", "IQ4_NL", *extra)
++                self.assertNotEqual(proc.returncode, 0)
++                self.assertIn("--dense-q takes only", proc.stdout + proc.stderr)
++
++    def test_dense_q_allows_no_vision(self):
++        out = pathlib.Path(self.td.name) / "iq4-novision.basalt"
++        proc = convert(self.root, out, "--dense-q", "IQ4_NL", "--no-vision")
++        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
++        verified = verify(out, self.root)
++        self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
++
+     def test_no_vision_leaves_the_tower_out(self):
+         out = pathlib.Path(self.td.name) / "novision.basalt"
+         self.assertEqual(convert(self.root, out, "--no-vision").returncode, 0)
+diff --git a/tools/convert/verify_mistral5.py b/tools/convert/verify_mistral5.py
+index 06d46dab4..4cc600771 100644
+--- a/tools/convert/verify_mistral5.py
++++ b/tools/convert/verify_mistral5.py
+@@ -71,7 +71,10 @@ def verify(pack: str, checkpoint: str, workers: int = 16) -> bool:
+     # the tensor table against the plan
+     g = M.Geometry(ck.params)
+     vision = any(n.startswith("v.") for n in meta["tensors"])
+-    plan = M.Plan(ck, g, vision)
++    dense_q = meta["tensors"].get("output", {}).get("type", "MXFP8")
++    if dense_q not in ("MXFP8", "Q8_0", "IQ4_NL", "Q6_K"):
++        raise S.ConvertError(f"{pack}: unsupported dense projection type {dense_q!r}")
++    plan = M.Plan(ck, g, vision, dense_q=dense_q)
+     experts = M.Experts(ck, g)
+     if [i[0] for i in plan.items] != list(meta["tensors"]):
+         bad("the tensor table's names or order differ from the release's plan")
