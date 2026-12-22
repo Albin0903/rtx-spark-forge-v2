@@ -156,4 +156,4 @@ Give `--engine` twice to `measure.py` to compare two builds. `--trace` shows whe
 
 The engine is Basalt, by Jesús Gulfo and its contributors. Several patches are open Basalt pull requests; each keeps its author. This page's layout follows [OXIL](https://github.com/zach0028/oxil), which does this work for Macs; no code of theirs is used. Everything borrowed is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-No licence has been chosen yet for this repository's own scripts. The patches change Basalt, which is under the MIT licence.
+This repository is under the [MIT licence](LICENSE), like Basalt, which the patches change.

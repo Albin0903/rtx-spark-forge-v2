@@ -156,4 +156,4 @@ Donnez `--engine` deux fois à `measure.py` pour comparer deux compilations. `--
 
 Le moteur est Basalt, de Jesús Gulfo et ses contributeurs. Plusieurs correctifs sont des pull requests Basalt encore ouvertes ; chacune garde son auteur. La mise en page suit [OXIL](https://github.com/zach0028/oxil), qui fait ce travail pour les Mac ; aucun code d'OXIL n'est utilisé. Tous les emprunts sont listés dans [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-Aucune licence n'est encore choisie pour les scripts de ce dépôt. Les correctifs modifient Basalt, qui est sous licence MIT.
+Ce dépôt est sous [licence MIT](LICENSE), comme Basalt, que les correctifs modifient.
