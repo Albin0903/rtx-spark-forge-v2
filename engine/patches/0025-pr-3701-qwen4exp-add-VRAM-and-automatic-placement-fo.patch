@@ -1,0 +1,1189 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 0xfha <0xfha@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:31:57 +0100
+Subject: [PATCH 25/44] pr#3701: qwen4exp: add VRAM and automatic placement for
+ the PLE table (@0xfha)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ data/flags.toml                               |  6 +-
+ docs/configuration/basalt_config.schema.json  |  2 +-
+ docs/configuration/index.md                   |  2 +-
+ include/basalt/model/flag_table.inc           |  2 +-
+ include/basalt/model/memory_plan.hpp          |  3 +
+ .../models/qwen4exp/decode/native_head.hpp    |  2 +-
+ .../basalt/models/qwen4exp/kernels/ngram.hpp  |  7 +-
+ include/basalt/platform/memory.hpp            |  7 ++
+ src/model/memory_plan.cpp                     | 10 ++-
+ src/models/qwen4exp/adapter.cpp               |  9 ++-
+ src/models/qwen4exp/adapter.hpp               |  1 +
+ src/models/qwen4exp/cli/options.cpp           |  8 ++-
+ src/models/qwen4exp/decode/native_head.cpp    | 10 +--
+ .../decode/verify/batch_execution.cpp         | 12 +++-
+ src/models/qwen4exp/decode/verify/capture.cpp |  1 +
+ .../qwen4exp/decode/verify/execution.cpp      |  2 +-
+ .../qwen4exp/decode/verify/lifecycle.cpp      |  2 +-
+ .../qwen4exp/decode/verify/record_layer.cpp   |  4 ++
+ src/models/qwen4exp/kernels/ngram.cpp         | 65 +++++++++++++++++--
+ src/models/qwen4exp/load/memory_plan.cpp      | 65 +++++++++++++++++--
+ src/models/qwen4exp/load/model.cpp            |  7 +-
+ src/models/qwen4exp/load/ple_auto.hpp         | 36 ++++++++++
+ src/models/qwen4exp/load/vision.cpp           |  9 +--
+ src/models/qwen4exp/prefill/inputs.cpp        | 27 +++++++-
+ src/models/qwen4exp/prefill/lifecycle.cpp     |  9 +--
+ src/platform/memory_available.cpp             | 20 +++++-
+ src/program/cli/flag_help.inc                 |  4 +-
+ src/program/generate/adapter.cpp              |  2 +-
+ tests/core/file_expert_source_test.cpp        |  5 +-
+ tests/model/memory_plan_test.cpp              | 64 ++++++++++++++++++
+ .../qwen4exp/kernels/ple_dev_parity.cpp       | 48 +++++++++++---
+ tests/platform/memory_test.cpp                | 10 +++
+ tests/program/flag_table_test.py              |  4 ++
+ 33 files changed, 409 insertions(+), 56 deletions(-)
+ create mode 100644 src/models/qwen4exp/load/ple_auto.hpp
+
+diff --git a/data/flags.toml b/data/flags.toml
+index c51cf1d93..1d6d728c4 100644
+--- a/data/flags.toml
++++ b/data/flags.toml
+@@ -49,9 +49,9 @@ tokens.doc = {binary = "CLI", default = "required", text = "The prompt as token
+ tokens-file.flag = {value = "PATH", type = "custom"}
+ tokens-file.help = "pretokenized prompt, commas or whitespace (alternative to --tokens)"
+ tokens-file.doc_in = "tokens"
+-ple-io.flag = {value = "direct|ram", type = "string", default = "direct", models = ["qwen4exp", "deepseek41", "hy4flash"]}
+-ple-io.help = "n-gram table reads. direct (default): 4 KiB SSD\nreads, the table stays out of the engine's memory; ram: mmap with the whole table locked in RAM at start"
+-ple-io.doc = {type = "`direct`, `ram`", default = "`direct`", text = "Qwen4-35B-A3B, DeepSeek and Hy4-flash (the models with an n-gram table). `direct`: rows are read from the SSD in 4 KiB reads, so the table takes no RAM of its own; `ram`: the whole table is locked in RAM at start (in transparent huge pages where the system gives them), which reads its rows faster and takes the RAM. A rotational disk needs `ram`. On Linux the GPU driver holds the lock, so the process's locked-memory limit (`ulimit -l`, systemd `LimitMEMLOCK`) does not cap it."}
++ple-io.flag = {value = "direct|ram|vram|auto", type = "string", default = "direct", models = ["qwen4exp", "deepseek41", "hy4flash"]}
++ple-io.help = "n-gram table reads. direct (default): 4 KiB SSD\nreads, the table stays out of the engine's memory; ram locks the table in RAM. vram keeps Qwen4 Q8_0 or IQ4_NL rows and token embeddings on a single GPU. Qwen4 auto tries vram, then ram, then direct"
++ple-io.doc = {type = "`direct`, `ram`, `vram`, `auto`", default = "`direct`", text = "Qwen4-35B-A3B, DeepSeek and Hy4-flash (the models with an n-gram table). `direct`: rows are read from the SSD in 4 KiB reads, so the table takes no RAM of its own; `ram`: the whole table is locked in RAM at start (in transparent huge pages where the system gives them), which reads its rows faster and takes the RAM. On one Qwen4 GPU, `vram` loads the Q8_0 or IQ4_NL table and token embeddings into device memory at startup. Qwen4 `auto` plans once at startup. It prefers `vram` if all experts fit through full context, then `ram` if pinnable RAM and physical memory remaining after reported commitments both cover the host plan and reserve, otherwise `direct`. Shared-memory GPUs use `direct`. Allocation errors after selection still stop the load. On Linux the GPU driver holds the lock, so the process's locked-memory limit (`ulimit -l`, systemd `LimitMEMLOCK`) does not cap it."}
+ ple-row-cache.flag = {value = "N", type = "i64", default = 1048576, models = ["qwen4exp"]}
+ ple-row-cache.help = "bounded cache of fetched rows, 90 B each (default {default}; 0 = off)"
+ ple-row-cache.doc = {type = "rows", default = "1048576 (`0` = off)", text = "Qwen4-35B-A3B. Bounded cache of fetched n-gram rows, 90 bytes each."}
+diff --git a/docs/configuration/basalt_config.schema.json b/docs/configuration/basalt_config.schema.json
+index ad98aca6a..5142f128e 100644
+--- a/docs/configuration/basalt_config.schema.json
++++ b/docs/configuration/basalt_config.schema.json
+@@ -114,7 +114,7 @@
+     "expert-profile": {"type": ["string", "number"], "description": "Which experts start in VRAM."},
+     "tokens": {"type": ["string", "number"], "description": "The prompt as token ids."},
+     "tokens-file": {"type": ["string", "number"], "description": "The prompt as token ids."},
+-    "ple-io": {"type": ["string", "number"], "description": "Qwen4-35B-A3B, DeepSeek and Hy4-flash (the models with an n-gram table). `direct`: rows are read from the SSD in 4 KiB reads, so the table takes no RAM of its own; `ram`: the whole table is locked in RAM at start (in transparent huge pages where the system gives them), which reads its rows faster and takes the RAM. A rotational disk needs `ram`. On Linux the GPU driver holds the lock, so the process's locked-memory limit (`ulimit -l`, systemd `LimitMEMLOCK`) does not cap it."},
++    "ple-io": {"type": ["string", "number"], "description": "Qwen4-35B-A3B, DeepSeek and Hy4-flash (the models with an n-gram table). `direct`: rows are read from the SSD in 4 KiB reads, so the table takes no RAM of its own; `ram`: the whole table is locked in RAM at start (in transparent huge pages where the system gives them), which reads its rows faster and takes the RAM. On one Qwen4 GPU, `vram` loads the Q8_0 or IQ4_NL table and token embeddings into device memory at startup. Qwen4 `auto` plans once at startup. It prefers `vram` if all experts fit through full context, then `ram` if pinnable RAM and physical memory remaining after reported commitments both cover the host plan and reserve, otherwise `direct`. Shared-memory GPUs use `direct`. Allocation errors after selection still stop the load. On Linux the GPU driver holds the lock, so the process's locked-memory limit (`ulimit -l`, systemd `LimitMEMLOCK`) does not cap it."},
+     "ple-row-cache": {"type": ["string", "number"], "description": "Qwen4-35B-A3B. Bounded cache of fetched n-gram rows, 90 bytes each."},
+     "ple-inflight": {"type": ["string", "number"], "description": "Qwen4-35B-A3B. Outstanding SSD reads of the n-gram table with `ple-io direct`."},
+     "ple-delay-us": {"type": ["string", "number"], "description": "Fault injection: each n-gram row read completes no earlier than U microseconds. Settings of the table's reads (`ple-io`, `ple-row-cache`, `ple-inflight`) are in [configuration](index.md#expert-cache-and-memory)."},
+diff --git a/docs/configuration/index.md b/docs/configuration/index.md
+index 9d8abd5ef..81ad34c8f 100644
+--- a/docs/configuration/index.md
++++ b/docs/configuration/index.md
+@@ -164,7 +164,7 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
+ | `resident-cpu-experts` | entry or engine | switch | off (implied by `resident-experts`) | Qwen3.8-Flash-Next and Qwen4-35B-A3B. With `mmap-experts`: keep RAM-resident experts in ordinary RAM. |
+ | `vram-elastic` | entry or engine | switch | off | Flash-Next only. Hold the expert cache in segments so `POST /v1/vram` can lend VRAM between requests ([queued while a request runs](../running.md#lending-vram-post-v1vram)). |
+ | `vram-segment-mib` | entry or engine | MiB, at least 64 | 512 | Flash-Next only. Segment size for `vram-elastic`. |
+-| `ple-io` | entry or engine | `direct`, `ram` | `direct` | Qwen4-35B-A3B, DeepSeek and Hy4-flash (the models with an n-gram table). `direct`: rows are read from the SSD in 4 KiB reads, so the table takes no RAM of its own; `ram`: the whole table is locked in RAM at start (in transparent huge pages where the system gives them), which reads its rows faster and takes the RAM. A rotational disk needs `ram`. On Linux the GPU driver holds the lock, so the process's locked-memory limit (`ulimit -l`, systemd `LimitMEMLOCK`) does not cap it. |
++| `ple-io` | entry or engine | `direct`, `ram`, `vram`, `auto` | `direct` | Qwen4-35B-A3B, DeepSeek and Hy4-flash (the models with an n-gram table). `direct`: rows are read from the SSD in 4 KiB reads, so the table takes no RAM of its own; `ram`: the whole table is locked in RAM at start (in transparent huge pages where the system gives them), which reads its rows faster and takes the RAM. On one Qwen4 GPU, `vram` loads the Q8_0 or IQ4_NL table and token embeddings into device memory at startup. Qwen4 `auto` plans once at startup. It prefers `vram` if all experts fit through full context, then `ram` if pinnable RAM and physical memory remaining after reported commitments both cover the host plan and reserve, otherwise `direct`. Shared-memory GPUs use `direct`. Allocation errors after selection still stop the load. On Linux the GPU driver holds the lock, so the process's locked-memory limit (`ulimit -l`, systemd `LimitMEMLOCK`) does not cap it. |
+ | `ple-row-cache` | entry or engine | rows | 1048576 (`0` = off) | Qwen4-35B-A3B. Bounded cache of fetched n-gram rows, 90 bytes each. |
+ | `ple-inflight` | entry or engine | integer, at least 1 | 256 | Qwen4-35B-A3B. Outstanding SSD reads of the n-gram table with `ple-io direct`. |
+ | `expert-cache` | entry or engine | `auto` or a count | `auto` | Expert blobs kept in VRAM. `auto` takes what fits after weights, session and reserve. A count is honoured exactly or the start is refused with a one-line message (what fits, the free VRAM, the reserve); it is never trimmed. |
+diff --git a/include/basalt/model/flag_table.inc b/include/basalt/model/flag_table.inc
+index ea9c10416..ebd8a349b 100644
+--- a/include/basalt/model/flag_table.inc
++++ b/include/basalt/model/flag_table.inc
+@@ -1,5 +1,5 @@
+ // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
+-// table sha256 edb0d92a4a60a4d8c3b27e849336ee428c4b54b07c7cfe3cc8e0f49c3bfc2d41
++// table sha256 a890e618f2273efd789fb1275292ec110fe08737813abdee099f8b64ac8a89dd
+ // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
+ //
+ // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
+diff --git a/include/basalt/model/memory_plan.hpp b/include/basalt/model/memory_plan.hpp
+index 15a20f252..fa59d771f 100644
+--- a/include/basalt/model/memory_plan.hpp
++++ b/include/basalt/model/memory_plan.hpp
+@@ -69,6 +69,8 @@ struct MemoryAsk {
+     int64_t context = 0;
+     /// The planner's reads of the pack, shared by this ask's copies (the driver's alternatives).
+     std::shared_ptr<PackReads> reads = std::make_shared<PackReads>();
++    uint64_t optional_pin_room = 0;  ///< conservative budget before the reserve, zero if unknown
++    void sample_host();
+ };
+ 
+ /// One card's part of the start.
+@@ -89,6 +91,7 @@ struct CardMemory {
+     int64_t experts = 0;           ///< routed experts resident here at start
+     int64_t experts_full = 0;      ///< resident once the whole context is in use (elastic KV takes their room)
+     uint64_t expert_bytes = 0;
++    uint64_t ple = 0;              ///< device n-gram payload already counted in weights
+     uint64_t used() const { return weights + kv + workspace + runtime + vision + expert_bytes; }
+ };
+ 
+diff --git a/include/basalt/models/qwen4exp/decode/native_head.hpp b/include/basalt/models/qwen4exp/decode/native_head.hpp
+index be0cda592..a0fda5776 100644
+--- a/include/basalt/models/qwen4exp/decode/native_head.hpp
++++ b/include/basalt/models/qwen4exp/decode/native_head.hpp
+@@ -93,7 +93,7 @@ public:
+     NativeEmbed(const NativeEmbed&) = delete;
+     NativeEmbed& operator=(const NativeEmbed&) = delete;
+     /// The table in pinned host memory (or VRAM) and its hot rows' copy, read in the caller's pass (`reads`).
+-    bool load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, LoadPlan& reads, std::string& err);
++    bool load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, LoadPlan& reads, std::string& err, bool vram = false);
+     /// Rows for device token ids.
+     void gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const;
+     /// One row for a host token id.
+diff --git a/include/basalt/models/qwen4exp/kernels/ngram.hpp b/include/basalt/models/qwen4exp/kernels/ngram.hpp
+index 08c62bea2..9c66789b2 100644
+--- a/include/basalt/models/qwen4exp/kernels/ngram.hpp
++++ b/include/basalt/models/qwen4exp/kernels/ngram.hpp
+@@ -128,6 +128,8 @@ void iq4nl_dequant_row(const uint8_t* row, float* out160, int hd = PLE_HEAD_DIM)
+ /// in float; `bias160` is the row's head's hd values (`per_layer_token_embd.head_bias`), or null for none.
+ void exl3_ring_dequant_row(const uint8_t* row, int k, const float* bias160, float* out160, int hd = PLE_HEAD_DIM);
+ 
++struct PleDev;
++
+ /// How the table's rows are read. `Direct` is the default: 4 KiB reads from the SSD (platform::DirectFile),
+ /// so the table never occupies the process's memory. `Mmap` is the earlier memory-mapped path, kept as the
+ /// A/B arm; it returns the same bytes.
+@@ -135,7 +137,8 @@ void exl3_ring_dequant_row(const uint8_t* row, int k, const float* bias160, floa
+ /// The table is a section of the model file, which the expert source maps and the loaders read. Direct mode drops
+ /// its own mapping after the header parse, and its reader opens the file as one mapped elsewhere, so those views do
+ /// not serialize its reads (see DirectFile::open).
+-enum class PleIo { Direct, Mmap };
++/// Vram loads one complete table to the device and gathers on the GPU.
++enum class PleIo { Direct, Mmap, Vram };
+ 
+ struct PleIoOptions {
+     PleIo mode = PleIo::Direct;
+@@ -260,6 +263,8 @@ public:
+     /// One line of reader statistics (Direct mode), e.g. for --stats. Empty in Mmap mode.
+     std::string io_report() const;
+     PleIo mode() const;
++    /// The table's own CUDA allocation. Valid until close(), populated by the startup pass.
++    const PleDev* vram() const;
+     /// The table as host memory a device gather can read: false in Direct mode, or for a format with no device decode.
+     bool host_view(PleHostView& v) const;
+ 
+diff --git a/include/basalt/platform/memory.hpp b/include/basalt/platform/memory.hpp
+index 58adc8d81..bacd9cedc 100644
+--- a/include/basalt/platform/memory.hpp
++++ b/include/basalt/platform/memory.hpp
+@@ -208,6 +208,13 @@ struct HostMemory {
+     uint64_t cgroup_available = ~uint64_t{0};
+     // Siblings share every ancestor above the visible leaf. Even a looser ancestor can bind after the full reserve.
+     uint64_t ancestor_available = ~uint64_t{0}, ancestor_limit = ~uint64_t{0};
++    // Optional long-lived pins must leave room for commitments that have not faulted in.
++    // Resident commitments overlap the pages already missing from pinnable.
++    uint64_t uncommitted = 0;
++    uint64_t optional_pin_room() const { return pinnable < uncommitted ? pinnable : uncommitted; }
++    void set_commitment(uint64_t physical, uint64_t committed) {
++        uncommitted = physical > committed ? physical - committed : 0;
++    }
+ 
+     uint64_t shared_room(bool pinned) const {
+         const uint64_t host = host_available ? (pinned ? host_pinnable : host_available) : (pinned ? pinnable : available);
+diff --git a/src/model/memory_plan.cpp b/src/model/memory_plan.cpp
+index d2afc13ee..7fc377087 100644
+--- a/src/model/memory_plan.cpp
++++ b/src/model/memory_plan.cpp
+@@ -4,11 +4,19 @@
+ #include <algorithm>
+ 
+ #include "basalt/core/ram_load.hpp"
++#include "basalt/platform/memory.hpp"
+ #include "basalt/core/tier_policy.hpp"
+ #include <cstdio>
+ 
+ namespace basalt::model {
+ 
++void MemoryAsk::sample_host() {
++    platform::HostMemory m;
++    const bool known = platform::host_available_memory(m);
++    host_available = known ? m.available : platform::available_memory();
++    optional_pin_room = known ? m.optional_pin_room() : 0;
++}
++
+ void ModelAdapter::plan_memory(const MemoryAsk& ask, MemoryPlan& out) const {
+     (void) ask;
+     out.reason = std::string(arch()) + ": this model's start sizes its memory as it allocates, with no dry run";
+@@ -196,7 +204,7 @@ std::string card_json(const CardMemory& c, int64_t experts_total) {
+     char share[32];
+     std::snprintf(share, sizeof share, "%.4f", experts_total > 0 ? (double) c.experts / (double) experts_total : 0.0);
+     return "{\"device\":" + inum(c.device) + ",\"visible\":" + inum(c.visible) + ",\"role\":" + quote(c.role) + ",\"free\":" + num(c.free) + ",\"total\":" + num(c.total) +
+-           ",\"reclaimed\":" + num(c.reclaimed) + ",\"reserve\":" + num(c.reserve) + ",\"weights\":" + num(c.weights) + ",\"kv\":{\"bytes\":" + num(c.kv) +
++           ",\"reclaimed\":" + num(c.reclaimed) + ",\"reserve\":" + num(c.reserve) + ",\"weights\":" + num(c.weights) + (c.ple ? ",\"ple\":" + num(c.ple) : "") + ",\"kv\":{\"bytes\":" + num(c.kv) +
+            ",\"per_token\":" + num(c.kv_per_token) + ",\"full\":" + num(c.kv_full) + "},\"workspace\":" + num(c.workspace) +
+            ",\"runtime\":" + num(c.runtime) + ",\"vision\":" + num(c.vision) +
+            ",\"experts\":{\"count\":" + inum(c.experts) + ",\"full\":" + inum(c.experts_full) + ",\"bytes\":" + num(c.expert_bytes) +
+diff --git a/src/models/qwen4exp/adapter.cpp b/src/models/qwen4exp/adapter.cpp
+index eb1196250..8b11e73c4 100644
+--- a/src/models/qwen4exp/adapter.cpp
++++ b/src/models/qwen4exp/adapter.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "basalt/artifact/gguf_reader.hpp"
+ #include "basalt/core/model_file.hpp"
++#include "basalt/log.hpp"
+ #include "basalt/models/qwen4exp/decode/layout.hpp"
+ #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+ #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+@@ -34,7 +35,13 @@ public:
+     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
+ 
+     std::optional<int> run(program::CommonOptions& o, std::vector<program::GpuCard>& cards) const override {
+-        return run_engine(static_cast<Options&>(o), cards);
++        auto& options = static_cast<Options&>(o);
++        if (options.ple_io == "auto") {
++            options.plan_spec = planned_spec(options);
++            options.ple_io = auto_ple_mode(options);
++            basalt::log::info("basalt generate", "--ple-io auto selected %s", options.ple_io.c_str());
++        }
++        return run_engine(options, cards);
+     }
+ 
+     model::KvFormats kv_formats() const override { return qwen4exp::kv_formats(); }
+diff --git a/src/models/qwen4exp/adapter.hpp b/src/models/qwen4exp/adapter.hpp
+index f61aaf079..3acd73746 100644
+--- a/src/models/qwen4exp/adapter.hpp
++++ b/src/models/qwen4exp/adapter.hpp
+@@ -10,6 +10,7 @@ namespace basalt::models::qwen4exp {
+ std::unique_ptr<model::ModelAdapter> make_adapter();
+ /// The dry run of a start (memory_plan.hpp): load/memory_plan.cpp.
+ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
++std::string auto_ple_mode(const Options& o);
+ int run_engine(Options& o, std::vector<program::GpuCard>& cards);
+ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs& args, Options& o, int& code);
+ std::optional<int> finish_flags(Options& o);
+diff --git a/src/models/qwen4exp/cli/options.cpp b/src/models/qwen4exp/cli/options.cpp
+index d9f12f503..0d548cda0 100644
+--- a/src/models/qwen4exp/cli/options.cpp
++++ b/src/models/qwen4exp/cli/options.cpp
+@@ -76,8 +76,8 @@ std::optional<int> prepare_input_options(Options& o) {
+         return 2;
+     }
+ 
+-    if ((o.ple_io != "direct" && o.ple_io != "ram") || o.ple_row_cache < 0 || o.ple_inflight < 1 ||
+-        o.ple_inflight > 1024 || !(o.ple_delay_us >= 0)) {
++    if ((o.ple_io != "direct" && o.ple_io != "ram" && o.ple_io != "vram" && o.ple_io != "auto") ||
++        o.ple_row_cache < 0 || o.ple_inflight < 1 || o.ple_inflight > 1024 || !(o.ple_delay_us >= 0)) {
+         basalt::log::error("basalt generate", "invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us");
+         return 2;
+     }
+@@ -85,6 +85,10 @@ std::optional<int> prepare_input_options(Options& o) {
+ }
+ 
+ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu) {
++    if (o.ple_io == "vram" && multi_gpu) {
++        basalt::log::error("basalt generate", "--ple-io vram requires one GPU per engine");
++        return 2;
++    }
+     // positions, cells and pooled-block indices are cast to int32 on the device path.
+     if (o.max_context > 2147483647LL - 8) {
+         basalt::log::error("basalt generate", "--max-context must be below 2^31");
+diff --git a/src/models/qwen4exp/decode/native_head.cpp b/src/models/qwen4exp/decode/native_head.cpp
+index 07c636833..615df223e 100644
+--- a/src/models/qwen4exp/decode/native_head.cpp
++++ b/src/models/qwen4exp/decode/native_head.cpp
+@@ -254,7 +254,7 @@ NativeEmbed::~NativeEmbed() {
+     else if (dev_) cudaFree(const_cast<void*>(dev_));   // the VRAM fallback below
+ }
+ 
+-bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, LoadPlan& reads, std::string& err) {
++bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, LoadPlan& reads, std::string& err, bool vram) {
+     try {
+         const basalt::GgufModel model(shards);
+         err = basalt::model::check_architecture(model.meta());
+@@ -281,22 +281,22 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
+         it.file = reads.file(gguf.path());
+         it.off = gguf.data_start() + t->offset;
+         it.bytes = bytes_;
+-        if (cudaHostAlloc(&host_, bytes_, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
++        if (vram || cudaHostAlloc(&host_, bytes_, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+             // Under WSL2 the driver's pinned/mapped host budget (~1 GiB) can be spent by the GPU contexts
+             // themselves (three cards). The table is only gathered from, so keep it in the current device's VRAM
+             // instead: it costs its size there and reads faster than over PCIe.
+-            cudaGetLastError();
++            if (!vram) cudaGetLastError();
+             host_ = nullptr;
+             void* d = nullptr;
+             if (cudaMalloc(&d, bytes_) != cudaSuccess) {
+                 cudaGetLastError();
+-                err = "native embedding: cannot pin " + std::to_string(bytes_ >> 20) + " MiB, nor place it in VRAM";
++                err = "native embedding: cannot place " + std::to_string(bytes_ >> 20) + " MiB in VRAM";
+                 return false;
+             }
+             it.dev = d;
+             cudaGetDevice(&it.device);
+             reads.add(it);
+-            basalt::log::warn("basalt", "native embedding: cannot pin %llu MiB, kept in VRAM instead",
++            if (!vram) basalt::log::warn("basalt", "native embedding: cannot pin %llu MiB, kept in VRAM instead",
+                          (unsigned long long) (bytes_ >> 20));
+             dev_ = d;
+         } else {
+diff --git a/src/models/qwen4exp/decode/verify/batch_execution.cpp b/src/models/qwen4exp/decode/verify/batch_execution.cpp
+index 57fc0bcf8..fc22047bb 100644
+--- a/src/models/qwen4exp/decode/verify/batch_execution.cpp
++++ b/src/models/qwen4exp/decode/verify/batch_execution.cpp
+@@ -86,7 +86,9 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
+     const int64_t CB = 2 + max_t_;
+     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+-    const bool do_ple = ss_->ple.ready() && ple_stage() && tp_rank_ != 1;
++    const bool ple_on = ss_->ple.ready() && ple_stage() && tp_rank_ != 1;
++    const bool gpu_ple = ple_on && ss_->ple.table->vram();
++    const bool do_ple = ple_on && !gpu_ple;
+     uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
+     int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
+     int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
+@@ -109,8 +111,11 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
+             for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = rope_pos;
+             for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = rope_pos;
+             for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = rope_pos;
+-            if (do_ple) {
+-                ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, ple_rows + t * PLE_N_HEADS);
++            if (do_ple || gpu_ple) {
++                if (gpu_ple) {
++                    h_pprev_[2 * t] = prev[0];
++                    h_pprev_[2 * t + 1] = prev[1];
++                } else ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, ple_rows + t * PLE_N_HEADS);
+                 prev[0] = prev[1];
+                 prev[1] = tokens[t];
+             }
+@@ -130,6 +135,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
+     }
+     for (int t = R; t < Rb; ++t) {   // masked padding rows: valid token/pos for dense/MoE, slot -1 so GDN/QSA/PLE skip them
+         h_tok_[t] = 0;
++        if (gpu_ple) h_pprev_[2 * t] = h_pprev_[2 * t + 1] = -1;
+         int32_t* st = h_step_ + t * kStepCount;
+         st[kStepPos] = 0;
+         st[kStepNKv] = 0;
+diff --git a/src/models/qwen4exp/decode/verify/capture.cpp b/src/models/qwen4exp/decode/verify/capture.cpp
+index dd29110cf..16db8051c 100644
+--- a/src/models/qwen4exp/decode/verify/capture.cpp
++++ b/src/models/qwen4exp/decode/verify/capture.cpp
+@@ -38,6 +38,7 @@ bool Verifier::refresh_ar(std::string& err) {
+ void Verifier::pick_ple_dev() {
+     if (ple_dev_tried_ || ss_ == nullptr || !ss_->ple.ready() || !ple_stage()) return;
+     ple_dev_tried_ = true;
++    if ((ple_dev_ = ss_->ple.table->vram()) != nullptr) return;
+     if (basalt::core::exp_flag("ple_dev", 0) == 0) return;
+     std::string why;
+     ple_dev_ = basalt::kernels::ple_dev_get(*ss_->ple.table, ss_->ple.consts, why);
+diff --git a/src/models/qwen4exp/decode/verify/execution.cpp b/src/models/qwen4exp/decode/verify/execution.cpp
+index e04e91f32..9e0ce2e19 100644
+--- a/src/models/qwen4exp/decode/verify/execution.cpp
++++ b/src/models/qwen4exp/decode/verify/execution.cpp
+@@ -264,7 +264,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
+     staged_ = false;
+     const bool ple_on = ss.ple.ready() && ple_stage();
+     static const bool ple_check = basalt::core::exp_flag("ple_dev", 0) == 2;   // both gathers, compared at the end
+-    const bool do_ple = ple_on && tp_rank_ != 1 && (ple_dev_ == nullptr || ple_check);   // the host's gather
++    const bool do_ple = ple_on && tp_rank_ != 1 && (ple_dev_ == nullptr || (ple_check && !ss.ple.table->vram()));   // the host's gather
+     if (ple_on && ple_dev_ != nullptr) {
+         h_pprev_[0] = ss.ple_prev[0];
+         h_pprev_[1] = ss.ple_prev[1];
+diff --git a/src/models/qwen4exp/decode/verify/lifecycle.cpp b/src/models/qwen4exp/decode/verify/lifecycle.cpp
+index e74435665..01b6c9def 100644
+--- a/src/models/qwen4exp/decode/verify/lifecycle.cpp
++++ b/src/models/qwen4exp/decode/verify/lifecycle.cpp
+@@ -413,7 +413,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+               mapped(64, (void**) &h_flagB_, (void**) &m_flagB_) &&
+               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
+               mapped(64, (void**) &h_head_from_, (void**) &m_head_from_) &&
+-              mapped(64, (void**) &h_pprev_, (void**) &m_pprev_) &&
++              mapped(64 + 2 * T * sizeof(int32_t), (void**) &h_pprev_, (void**) &m_pprev_) &&
+               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
+     if (!ok) { err = "verify: mapped staging allocation failed"; return false; }
+     // the GPU plan: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)
+diff --git a/src/models/qwen4exp/decode/verify/record_layer.cpp b/src/models/qwen4exp/decode/verify/record_layer.cpp
+index 4b558ebe4..53ffe9326 100644
+--- a/src/models/qwen4exp/decode/verify/record_layer.cpp
++++ b/src/models/qwen4exp/decode/verify/record_layer.cpp
+@@ -70,6 +70,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
+     if (l == 1 && ple_on) {
+         if (!ple_side && v_.ple_dev_ != nullptr && !v_.batch_rec_) {   // --exp ple_dev: no host rows to wait for
+             ple_dev_gather(*v_.ple_dev_, v_.tok_, v_.m_pprev_, (int) T, v_.ple_, cs);
++        } else if (v_.batch_rec_ && ss.ple.table->vram()) {
++            // Slots have independent histories. Never let a token from another slot enter the hash.
++            for (int64_t t = 0; t < T; ++t)
++                ple_dev_gather(*ss.ple.table->vram(), v_.tok_ + t, v_.m_pprev_ + 2 * t, 1, v_.ple_ + t * N, cs);
+         } else if (!ple_side) {
+             if (v_.lb_ == 1) {
+                 if (!v_.batch_rec_) wait_flag_ge(v_.m_flag_ + 8, 1, cs);
+diff --git a/src/models/qwen4exp/kernels/ngram.cpp b/src/models/qwen4exp/kernels/ngram.cpp
+index 724f71b14..77642bde0 100644
+--- a/src/models/qwen4exp/kernels/ngram.cpp
++++ b/src/models/qwen4exp/kernels/ngram.cpp
+@@ -2,6 +2,8 @@
+ //
+ // See include/basalt/models/qwen4exp/kernels/ngram.hpp for the semantics, the rival readings, and the note on MADV_RANDOM.
+ #include "basalt/models/qwen4exp/kernels/ngram.hpp"
++#include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
++#include <cuda_runtime_api.h>
+ #include "basalt/artifact/gguf_reader.hpp"
+ #include "basalt/artifact/dequant.hpp"
+ #include "basalt/core/loader.hpp"
+@@ -174,6 +176,7 @@ struct PleTable::Impl {
+     // Direct mode: the mapping above is released after the header parse and every row comes
+     // from an SSD read into `raw` (see PleReader).
+     PleIo mode = PleIo::Mmap;
++    PleDev gpu{};
+     basalt::ngram::PleReader reader;
+     basalt::core::RamTable ram;   // --ple-io ram: the table whole in memory
+     // `ring_mu` guards the single-token slot (ticket, pending, rows) and the prefetch ring (n_prefetch,
+@@ -348,7 +351,11 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
+     // PleReader's row_bytes is a runtime parameter: every format's rows go through the same generic path
+     // (ple_reader_test --selftest covers straddling, caching, in-flight tickets, keep-alive).
+     impl_->n_rows = t->shape[1];
+-    impl_->data = impl_->file->tensor_data(*t);
++    if (!impl_->n_rows || impl_->n_rows > UINT64_MAX / impl_->rb) {
++        err = "invalid n-gram row count";
++        close();
++        return false;
++    }
+ 
+     // THE CHECK THAT MAKES THE OFFSET FALSIFIABLE.  The manifest's `shard2_tensor.offset` is 0, but that is
+     // the offset within the GGUF's DATA SECTION: the file's first 192 bytes are a header, and reading at 0
+@@ -361,7 +368,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
+     const uint64_t need = impl_->n_rows * (uint64_t) impl_->rb;
+     const uint64_t have = impl_->file->file_size() - impl_->file->data_start();
+     const bool alone = impl_->file->tensors().size() == 1;
+-    if (alone ? need != have : t->offset + need > have) {
++    if (t->offset > have || need > have - t->offset || (alone && need != have)) {
+         char buf[256];
+         std::snprintf(buf, sizeof buf,
+                       "PLE table size mismatch: %llu rows x %d B = %llu at offset %llu, but the file holds %llu from "
+@@ -373,7 +380,48 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
+         close();
+         return false;
+     }
+-    if (io.mode == PleIo::Direct) {
++    if (io.mode == PleIo::Vram) {
++        if (impl_->fmt != PleFormat::Q8_0 && impl_->fmt != PleFormat::IQ4_NL) {
++            err = "--ple-io vram requires Q8_0 or IQ4_NL n-gram rows";
++            close();
++            return false;
++        }
++        core::LoadItem item;
++        item.off = impl_->file->data_start() + t->offset;
++        item.bytes = need;
++        delete impl_->file;
++        impl_->file = nullptr;
++        cudaError_t status = cudaGetDevice(&item.device);
++        if (status == cudaSuccess) status = cudaMalloc(&item.dev, need);
++        if (status != cudaSuccess) {
++            err = "--ple-io vram: allocating " + std::to_string(need) + " bytes for the n-gram table failed: " +
++                  cudaGetErrorString(status);
++            close();
++            return false;
++        }
++        auto& d = impl_->gpu;
++        d.rows = static_cast<const uint8_t*>(item.dev);
++        d.n_rows = impl_->n_rows;
++        d.row_bytes = impl_->rb;
++        d.hd = hd;
++        d.fmt = impl_->fmt == PleFormat::Q8_0 ? 2 : 0;
++        d.consts = io.consts;
++        core::LoadPlan own;
++        auto& plan = io.reads ? *io.reads : own;
++        item.file = plan.file(gguf_path);
++        plan.add(item);
++        if (io.reads == nullptr) {
++            core::Loader loader;
++            if (!loader.run(own, err)) {
++                close();
++                return false;
++            }
++        }
++        basalt::log::info("basalt ple", "VRAM allocated on GPU %d for all %llu %s rows (%llu bytes), GPU prefill and decode",
++                          item.device, (unsigned long long) d.n_rows, format(), (unsigned long long) need);
++    } else if (io.mode == PleIo::Mmap) {
++        impl_->data = impl_->file->tensor_data(*t);
++    } else if (io.mode == PleIo::Direct) {
+         // The parse above is the validated source of the offset; the mapping itself is not kept, so no page of
+         // the table can enter this process's working set or the file cache through it.
+         const uint64_t table_offset = impl_->file->data_start() + t->offset;
+@@ -434,6 +482,7 @@ void PleTable::wait_prefetches() {
+ }
+ 
+ void PleTable::prefetch_rows(const uint32_t* rows16) {
++    if (vram()) return;
+     if (impl_->mode != PleIo::Direct) {
+         if (!impl_->locked && impl_->ram.data() == nullptr)
+             basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows16, PLE_N_HEADS);
+@@ -455,6 +504,7 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
+ }
+ 
+ void PleTable::prefetch_batch(const uint32_t* rows, size_t n_tokens) {
++    if (vram()) return;
+     if (impl_->mode != PleIo::Direct) {
+         if (!impl_->locked && impl_->ram.data() == nullptr)
+             basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows, n_tokens * PLE_N_HEADS);
+@@ -474,6 +524,8 @@ void PleTable::close() {
+     wait_prefetches();
+     impl_->reader.close();
+     impl_->ram.close();
++    if (impl_->gpu.rows) cudaFree(const_cast<uint8_t*>(impl_->gpu.rows));
++    impl_->gpu = {};
+     impl_->pending = false;
+     impl_->locked = false;
+     impl_->mode = PleIo::Mmap;
+@@ -488,7 +540,8 @@ void PleTable::close() {
+     impl_->head_bias.clear();
+ }
+ 
+-bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
++const PleDev* PleTable::vram() const { return impl_->gpu.rows ? &impl_->gpu : nullptr; }
++bool PleTable::is_open() const { return impl_->gpu.rows != nullptr || impl_->data != nullptr || impl_->reader.is_open(); }
+ bool PleTable::locked() const { return impl_->locked; }
+ bool PleTable::ram_staged() const { return impl_->ram.data() != nullptr; }
+ const char* PleTable::format() const {
+@@ -519,6 +572,7 @@ int PleTable::head_dim() const { return impl_->hd; }
+ uint64_t PleTable::bytes_read() const { return impl_->bytes_read; }
+ 
+ void PleTable::read_row(uint32_t row, float* out160) const {
++    if (vram()) throw std::logic_error("VRAM table requires device gather");
+     if (impl_->mode == PleIo::Direct && impl_->reader.is_open()) {
+         uint8_t raw[PLE_ROW_BYTES_MAX];
+         std::string err;
+@@ -540,6 +594,7 @@ void PleTable::read_row(uint32_t row, float* out160) const {
+ }
+ 
+ bool PleTable::issue(const uint32_t* rows16) {
++    if (vram()) return false;
+     wait_prefetches();
+     {
+         std::lock_guard<std::mutex> lk(impl_->ring_mu);
+@@ -662,6 +717,7 @@ void ple_gather_set_capture_delay_us(double us) { GatherPool::capture_delay_us.s
+ #endif
+ 
+ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err, bool spin) {
++    if (vram()) { err = "VRAM table requires device gather"; return false; }
+     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+     if (impl_->mode == PleIo::Direct) {
+         // own ticket and own buffer: nothing here touches the decode path's ring or single-token slot
+@@ -764,6 +820,7 @@ std::string PleTable::io_report() const {
+ }
+ 
+ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
++    if (vram()) throw std::logic_error("VRAM table requires device gather");
+     if (impl_->mode == PleIo::Direct) {
+         // `gather` stays const for its existing callers; the reader's state is the table's I/O state.
+         PleTable* self = const_cast<PleTable*>(this);
+diff --git a/src/models/qwen4exp/load/memory_plan.cpp b/src/models/qwen4exp/load/memory_plan.cpp
+index 914430136..55254662c 100644
+--- a/src/models/qwen4exp/load/memory_plan.cpp
++++ b/src/models/qwen4exp/load/memory_plan.cpp
+@@ -27,6 +27,10 @@
+ #include "late_bytes.hpp"
+ #include "peer_keep.hpp"
+ #include "pin_plan.hpp"
++#include "ple_auto.hpp"
++#include "basalt/core/gpu_mem_info.hpp"
++#include "basalt/core/on_device.hpp"
++#include "models/qwen4exp/adapter.hpp"
+ #include "split_budget.hpp"
+ #include "window_rows.hpp"
+ #include "models/qwen4exp/cli/kv_batch.hpp"
+@@ -325,6 +329,7 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
+ // pack cannot be planned.
+ struct PlanPack {
+     std::string reason;
++    bool device_ple = false;
+     core::ModelFile mf;
+     core::ModelSources srcs;
+     core::ModelGeometry g;
+@@ -355,6 +360,10 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
+         const GgufFile meta(path);
+         if (const std::string refused = geometry_from_meta(meta, g); !refused.empty()) return refuse(refused);
+         select_shape(g);
++        if (const auto* t = meta.find("per_layer_token_embd.weight")) {
++            const std::string fmt = t->type_name();
++            k.device_ple = fmt == "Q8_0" || fmt == "IQ4_NL";
++        }
+     } catch (const std::exception& e) {
+         return refuse(e.what());
+     }
+@@ -419,13 +428,15 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
+         k.draft_bind = core::MtpDrafter::bind_bytes(core::MtpFiles::from(k.srcs), g.n_embd, o.plan_spec, k.head_form, k.n_vocab);
+ }
+ 
+-}  // namespace
+-
+-void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
++void plan_one(const model::MemoryAsk& ask, model::MemoryPlan& p) {
+     const Options& raw_o = static_cast<const Options&>(*ask.o);
+     const size_t n_cards = ask.cards.size();
+     const bool peer = n_cards > 1 && raw_o.gpus.mode == program::GpuMode::Peer;
+     const bool split = n_cards > 1 && raw_o.gpus.mode == program::GpuMode::Split;
++    if (ask.req.ple_io == "vram" && n_cards != 1) {
++        p.reason = "--ple-io vram requires one GPU per engine";
++        return;
++    }
+     if (n_cards > 1 && !peer && !split) {
+         p.reason = std::string("qwen4exp: gpu-mode ") + program::gpu_mode_name(raw_o.gpus.mode) + " has no dry run";
+         return;
+@@ -504,8 +515,21 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
+                                     : core::Verifier::hc8_plan_bytes([&](const std::string& n) { return k.names.count(n) > 0; }, g);
+     const uint64_t embd = tensor_bytes(tensors, "token_embd.weight");
+     const int64_t n_vocab = k.n_vocab;
+-    c.weights += core::cuda_malloc_bytes(embd / (uint64_t) n_vocab * (uint64_t) std::min<int64_t>(core::NativeEmbed::kHotRows, n_vocab));
+-    p.host.pinned += embd;   // the embedding, mapped
++    if (ask.req.ple_io == "vram") {
++        if (!k.device_ple) {
++            p.reason = "--ple-io vram requires Q8_0 or IQ4_NL n-gram rows";
++            return;
++        }
++        c.ple = tensor_bytes(tensors, "per_layer_token_embd.weight");
++        if (!c.ple || !embd) {
++            p.reason = "--ple-io vram requires both n-gram and token embeddings";
++            return;
++        }
++        c.weights += core::cuda_malloc_bytes(embd) + core::cuda_malloc_bytes(c.ple);
++    } else {
++        c.weights += core::cuda_malloc_bytes(embd / (uint64_t) n_vocab * (uint64_t) std::min<int64_t>(core::NativeEmbed::kHotRows, n_vocab));
++        p.host.pinned += embd;
++    }
+     const core::NativeHead::Form& head_form = k.head_form;
+     c.weights += core::cuda_malloc_bytes(head_form.bytes());
+     // the block drafter when speculation is on
+@@ -694,4 +718,35 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
+     }
+ }
+ 
++}  // namespace
++
++void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
++    if (ask.req.ple_io != "auto") return plan_one(ask, p);
++    const uint64_t reserve = core::plan_reserve((uint64_t) ask.o->ram_reserve_mib << 20);
++    p = plan_auto_ple(ask, reserve, core::current_device_unified_memory(), plan_one);
++}
++
++std::string auto_ple_mode(const Options& o) {
++    model::MemoryAsk ask;
++    ask.o = &o;
++    ask.req.paths = {o.model};
++    ask.req.ple_io = "auto";
++    ask.kv = o.kv.empty() ? model::kv_default(kv_formats()) : o.kv;
++    ask.context = o.max_context;
++    ask.sample_host();
++    for (const auto& card : o.gpus.cards) {
++        const core::OnDevice on(card.device);
++        size_t free_b = 0, total_b = 0;
++        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
++            (void) cudaGetLastError();
++            return "direct";
++        }
++        ask.cards.push_back({card.device, card.index, free_b, total_b});
++    }
++    if (ask.cards.empty()) return "direct";
++    model::MemoryPlan p;
++    plan_memory(ask, p);
++    return p.host.ple_mode.empty() ? "direct" : p.host.ple_mode;
++}
++
+ }  // namespace basalt::models::qwen4exp
+diff --git a/src/models/qwen4exp/load/model.cpp b/src/models/qwen4exp/load/model.cpp
+index 935797f23..89e3364ef 100644
+--- a/src/models/qwen4exp/load/model.cpp
++++ b/src/models/qwen4exp/load/model.cpp
+@@ -73,11 +73,14 @@ int model(Context& context) {
+             return 2;
+         }
+         const auto embed_t0 = std::chrono::steady_clock::now();
+-        if (!native_embed.load(o.native_shards, g.n_embd, 248320, reads, err)) {
++        if (!native_embed.load(o.native_shards, g.n_embd, 248320, reads, err, o.ple_io == "vram")) {
+             return fatal_start_error(err);
+         }
+         basalt::core::set_native_embed(&native_embed);
+-        basalt::log::info("basalt generate", "%s %s (largest blob %.2f MB), token embedding "
++        if (o.ple_io == "vram")
++            basalt::log::info("basalt generate", "full token embedding %s in VRAM (%.1f MiB)",
++                               basalt::ggml_type_name((uint32_t) native_embed.type()), (double) native_embed.bytes() / 1048576.0);
++        else basalt::log::info("basalt generate", "%s %s (largest blob %.2f MB), token embedding "
+                              "%s in mapped host memory (%.0f MiB, %.1f s), its first %lld rows in VRAM (%.1f MiB)",
+                      o.model.c_str(), g.dense() ? "dense, no experts" : "experts", (double) basalt::kernels::cpu::expert_layout().max_blob / 1e6,
+                      basalt::ggml_type_name((uint32_t) native_embed.type()), (double) native_embed.bytes() / 1048576.0,
+diff --git a/src/models/qwen4exp/load/ple_auto.hpp b/src/models/qwen4exp/load/ple_auto.hpp
+new file mode 100644
+index 000000000..4cdee89ef
+--- /dev/null
++++ b/src/models/qwen4exp/load/ple_auto.hpp
+@@ -0,0 +1,36 @@
++#pragma once
++
++#include "basalt/model/memory_plan.hpp"
++
++namespace basalt::models::qwen4exp {
++
++// Use the same pack reads and memory snapshot for each candidate. A RAM table also
++// costs device mapping space, so ask for its own plan before committing to it.
++template <class Plan>
++model::MemoryPlan plan_auto_ple(const model::MemoryAsk& ask, uint64_t reserve, bool unified, Plan plan) {
++    auto trial = ask;
++    auto run = [&](const char* mode) {
++        trial.req.ple_io = mode;
++        model::MemoryPlan p;
++        plan(trial, p);
++        return p;
++    };
++    if (unified) return run("direct");
++    const auto fits = [&](const model::MemoryPlan& p) {
++        return p.reason.empty() && p.why.empty() && reserve <= ask.host_available &&
++               p.host.total() <= ask.host_available - reserve;
++    };
++    if (ask.cards.size() == 1) {
++        auto gpu = run("vram");
++        if (fits(gpu) && gpu.cards.size() == 1 && gpu.cards.front().ple) {
++            model::settle(gpu);
++            if (gpu.verdict == "fits") return gpu;
++        }
++    }
++    auto ram = run("ram");
++    if (ram.host.ple && fits(ram) && reserve <= ask.optional_pin_room &&
++        ram.host.total() <= ask.optional_pin_room - reserve) return ram;
++    return run("direct");
++}
++
++}  // namespace basalt::models::qwen4exp
+diff --git a/src/models/qwen4exp/load/vision.cpp b/src/models/qwen4exp/load/vision.cpp
+index 861667acd..b86fb6848 100644
+--- a/src/models/qwen4exp/load/vision.cpp
++++ b/src/models/qwen4exp/load/vision.cpp
+@@ -17,13 +17,13 @@ int vision(Context& context) {
+ 
+     // ================================ THE PLE ================================
+     //
+-    // Layer 1 carries six `blk.1.ple_*` tensors and the model is wrong without the module.  Everything below is construction - the table
+-    // is a mapping of the ORIGINAL second GGUF shard, the six weights are already loaded in the arena, and the
+-    // three buffers are the only allocation.
++    // Layer 1 carries six PLE weights in the arena. The table is a separate allocation in RAM or VRAM,
++    // or an SSD reader. Its device allocation precedes expert-cache sizing.
+     // the hash and the table's per-head bias read the same head ranges
+     // (a pack without per-layer embeddings, Qwen4-MoE's default, has no PLE tensors and wires none)
+     const bool has_ple = wt.find("blk.1.ple_key.weight") != nullptr;
+     basalt::kernels::PleConsts ple_consts;
++    if (!has_ple && o.ple_io == "vram") return fatal_start_error("--ple-io vram needs a model with PLE weights");
+     if (has_ple) {
+         std::string perr;
+         try {
+@@ -61,7 +61,8 @@ int vision(Context& context) {
+             }
+         }
+         basalt::kernels::PleIoOptions pio;
+-        pio.mode = o.ple_io == "ram" ? basalt::kernels::PleIo::Mmap : basalt::kernels::PleIo::Direct;
++        pio.mode = o.ple_io == "vram" ? basalt::kernels::PleIo::Vram :
++                   o.ple_io == "ram" ? basalt::kernels::PleIo::Mmap : basalt::kernels::PleIo::Direct;
+         pio.lock = o.ple_io == "ram";
+         pio.reads = context.reads;   // the table in RAM is a part of the start's one pass
+         pio.consts = ple_consts;
+diff --git a/src/models/qwen4exp/prefill/inputs.cpp b/src/models/qwen4exp/prefill/inputs.cpp
+index 834c5493b..2a1733129 100644
+--- a/src/models/qwen4exp/prefill/inputs.cpp
++++ b/src/models/qwen4exp/prefill/inputs.cpp
+@@ -1,4 +1,5 @@
+ #include "run.hpp"
++#include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
+ #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+ #include "basalt/models/qwen4exp/decode/mtp.hpp"
+ #include "basalt/models/qwen4exp/decode/layout.hpp"
+@@ -113,7 +114,31 @@ bool Prefill::Run::Chunk::inputs() {
+     // ---- the PLE rows of the whole chunk, one batched SSD request on a thread (see ple_gather).  A later chunk's
+     // were read ahead during the previous chunk; the first chunk's are read beside layer 0 - they are needed from
+     // layer 1 on, and gathering them here first would leave the GPU idle for the whole read
+-    if (ple_on && !ple_next.valid())
++    if (ple_on && ss.ple.table->vram()) {
++        // Text and image chunks use the same raw token sequence and the two predecessors from the last chunk.
++        // The normal embedding gather has finished using tok_dev on this same stream.
++        ple_pending = false;
++        if (!m.tok_dev || (size_t) T * 2 + 2 > m.tok_host.size()) {
++            err = "prefill: no room for PLE token IDs";
++            return false;
++        }
++        int32_t* const ids = m.tok_host.data() + T;
++        ids[0] = prev[0];
++        ids[1] = prev[1];
++        for (int64_t i = 0; i < T; ++i) ids[2 + i] = (int32_t) tokens[c0 + i];
++        const auto status = cudaMemcpyAsync(m.tok_dev, ids, (T + 2) * sizeof(int32_t),
++                                            cudaMemcpyHostToDevice, m.cs);
++        if (status != cudaSuccess) {
++            err = std::string("prefill: PLE token IDs: ") + cudaGetErrorString(status);
++            return false;
++        }
++        try {
++            // The CUDA gather uses grid.y for tokens. Each slice can read its own preceding pair.
++            for (int64_t a = 0; a < T; a += 65535)
++                basalt::kernels::ple_dev_gather(*ss.ple.table->vram(), m.tok_dev + a + 2, m.tok_dev + a,
++                                                (int) std::min<int64_t>(65535, T - a), m.ple_emb + a * N, m.cs);
++        } catch (const std::exception& e) { err = e.what(); return false; }
++    } else if (ple_on && !ple_next.valid())
+         ple_next = std::async(std::launch::async, [&run = run, c0 = c0, b = ple_buf] {
+             return run.ple_gather(c0, b, run.ple_next_err);
+         });
+diff --git a/src/models/qwen4exp/prefill/lifecycle.cpp b/src/models/qwen4exp/prefill/lifecycle.cpp
+index 1e7e374fd..6907c7381 100644
+--- a/src/models/qwen4exp/prefill/lifecycle.cpp
++++ b/src/models/qwen4exp/prefill/lifecycle.cpp
+@@ -112,12 +112,12 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
+         }
+     if (next_ != nullptr) m.hand_rows = std::max(m.hand_rows, chunk);
+     if (m.tok_dev == nullptr) {
+-        if (const cudaError_t e = cudaMalloc((void**) &m.tok_dev, (size_t) chunk * sizeof(int32_t)); e != cudaSuccess) {
++        if (const cudaError_t e = cudaMalloc((void**) &m.tok_dev, ((size_t) chunk + 2) * sizeof(int32_t)); e != cudaSuccess) {
+             err = std::string("prefill: the token id buffer (") + cudaGetErrorString(e) + ")";
+             return false;
+         }
+         m.owned.push_back(m.tok_dev);
+-        m.tok_host.resize((size_t) chunk);
++        m.tok_host.resize((size_t) chunk * 2 + 2);
+     }
+     if (cudaStreamCreateWithFlags(&m.copy, cudaStreamNonBlocking) != cudaSuccess) { err = "prefill: copy stream"; return false; }
+     const size_t T = (size_t) chunk;
+@@ -156,8 +156,9 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
+             }
+         }
+     }
+-    // the PLE rows' host buffers, for a stage that runs layer 1
+-    for (int b = 0; stage_lb_ <= 1 && 1 < stage_le_ && b < 2; ++b) {
++    // A VRAM gather uses the token buffer, with no host embedding staging.
++    const bool device_ple = m.ss && m.ss->ple.table && m.ss->ple.table->vram();
++    for (int b = 0; !device_ple && stage_lb_ <= 1 && 1 < stage_le_ && b < 2; ++b) {
+         if (!m.ple_emb_host[b] &&
+             core::host_alloc((void**) &m.ple_emb_host[b], (size_t) T * N * 4, cudaHostAllocDefault) != cudaSuccess) {
+             cudaGetLastError();
+diff --git a/src/platform/memory_available.cpp b/src/platform/memory_available.cpp
+index a403d99cd..d435370de 100644
+--- a/src/platform/memory_available.cpp
++++ b/src/platform/memory_available.cpp
+@@ -3,6 +3,10 @@
+ // RAM guard.
+ #include "memory_internal.hpp"
+ 
++#if defined(_WIN32)
++#include <psapi.h>
++#endif
++
+ namespace basalt::platform {
+ 
+ namespace {
+@@ -15,12 +19,17 @@ uint64_t less_cma(uint64_t avail, uint64_t cma_free, uint64_t cma_total) {
+ #if defined(_WIN32)
+ namespace {
+ /// Available memory after the commit cap and total physical RAM in bytes. A failed query returns two zeros.
+-void memory_status(uint64_t& avail, uint64_t& total) {
++void memory_status(uint64_t& avail, uint64_t& total, HostMemory* snapshot = nullptr) {
+     MEMORYSTATUSEX ms{};
+     ms.dwLength = sizeof ms;
+     if (!GlobalMemoryStatusEx(&ms)) { avail = 0; total = 0; return; }
+     avail = capped_commit_available((uint64_t) ms.ullAvailPhys, (uint64_t) ms.ullAvailPageFile);
+     total = (uint64_t) ms.ullTotalPhys;
++    if (snapshot) {
++        PERFORMANCE_INFORMATION pi{};
++        if (K32GetPerformanceInfo(&pi, sizeof pi))
++            snapshot->set_commitment(total, (uint64_t) pi.CommitTotal * pi.PageSize);
++    }
+ }
+ 
+ // The OS's own reading, before a container limit lowers it (available_memory).
+@@ -162,7 +171,12 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
+     if (meminfo.empty()) {
+         // No memory accounting files and no cgroup hierarchy here: the OS reading is the whole answer, and there is
+         // no container limit tighter than it.
++#if defined(_WIN32)
++        uint64_t avail = 0, total = 0;
++        memory_status(avail, total, &m);
++#else
+         const uint64_t avail = os_available_memory();
++#endif
+         if (avail == 0) return false;
+         m.available = m.pinnable = m.host_available = m.host_pinnable = avail;
+         m.cgroup_limit = m.cgroup_available = m.cgroup_free = ~0ull;
+@@ -173,12 +187,15 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
+     std::ifstream info(meminfo);
+     std::string line;
+     uint64_t bytes = 0, cma_free = 0, cma_total = 0, mem_free = 0;
++    uint64_t physical = 0, committed = ~uint64_t{0};
+     while (std::getline(info, line)) {
+         std::istringstream fields(line);
+         std::string key, unit;
+         uint64_t value = 0;
+         if (fields >> key >> value >> unit && unit == "kB" && value <= std::numeric_limits<uint64_t>::max() / 1024) {
+             if (key == "MemAvailable:") bytes = value * 1024;
++            else if (key == "MemTotal:") physical = value * 1024;
++            else if (key == "Committed_AS:") committed = value * 1024;
+             else if (key == "CmaFree:") cma_free = value * 1024;
+             else if (key == "CmaTotal:") cma_total = value * 1024;
+             else if (key == "MemFree:") mem_free = value * 1024;
+@@ -189,6 +206,7 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
+         sample->source = "MemAvailable";
+         sample->host_available = bytes;
+     }
++    m.set_commitment(physical, committed);
+     // A long-term pin moves its pages out of CMA pageblocks, so neither their free pages nor the cache MemAvailable
+     // counts in them is pinnable: the CMA area is left out, or CmaFree where that is the larger (a CmaTotal of 0
+     // beside free CMA pages is reported too).
+diff --git a/src/program/cli/flag_help.inc b/src/program/cli/flag_help.inc
+index 3c5699d35..f131dbd69 100644
+--- a/src/program/cli/flag_help.inc
++++ b/src/program/cli/flag_help.inc
+@@ -7,8 +7,8 @@
+ "                       instead of the engine's own for the model\n"
+ "  --tokens LIST        the prompt as comma-separated token IDS (required)\n"
+ "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
+-"  --ple-io direct|ram  n-gram table reads. direct (default): 4 KiB SSD\n"
+-"                       reads, the table stays out of the engine's memory; ram: mmap with the whole table locked in RAM at start\n"
++"  --ple-io direct|ram|vram|auto  n-gram table reads. direct (default): 4 KiB SSD\n"
++"                       reads, the table stays out of the engine's memory; ram locks the table in RAM. vram keeps Qwen4 Q8_0 or IQ4_NL rows and token embeddings on a single GPU. Qwen4 auto tries vram, then ram, then direct\n"
+ "  --ple-row-cache N    bounded cache of fetched rows, 90 B each (default 1048576; 0 = off)\n"
+ "  --ple-inflight N     outstanding SSD reads (default 256)\n"
+ "  --ple-delay-us U     fault injection: each row read completes no earlier than U us\n"
+diff --git a/src/program/generate/adapter.cpp b/src/program/generate/adapter.cpp
+index 342525152..5c0abb0de 100644
+--- a/src/program/generate/adapter.cpp
++++ b/src/program/generate/adapter.cpp
+@@ -465,7 +465,7 @@ std::string memory_plan_json(basalt::program::CommonOptions& o, const basalt::mo
+     ask.file = &file;
+     ask.kv = o.kv.empty() ? basalt::model::kv_default(adapter.kv_formats()) : o.kv;
+     ask.context = o.max_context;
+-    ask.host_available = basalt::platform::available_memory();
++    ask.sample_host();
+     for (const basalt::model::GpuCards::Card& c : o.gpus.cards) {
+         basalt::model::CardRoom r;
+         r.device = c.device;
+diff --git a/tests/core/file_expert_source_test.cpp b/tests/core/file_expert_source_test.cpp
+index 8fb10f3c4..1e847e77a 100644
+--- a/tests/core/file_expert_source_test.cpp
++++ b/tests/core/file_expert_source_test.cpp
+@@ -559,13 +559,16 @@ void test_host_memory() {
+         fs::create_directories((t.path / rel).parent_path());
+         std::ofstream(t.path / rel) << text;
+     };
+-    put("meminfo", "MemTotal: 134217728 kB\nMemAvailable: 104857600 kB\n");   // 100 GiB available
+     const std::string mi = (t.path / "meminfo").string(), cg = (t.path / "cgroup").string(),
+                       root = (t.path / "fs").string();
+     auto probe = [&](const std::string& self) {
+         put("cgroup", self);
+         return host_available_memory(m, mi, cg, root);
+     };
++    put("meminfo", "MemTotal: 67108864 kB\nMemAvailable: 62914560 kB\nCommitted_AS: 20971520 kB\n");
++    require(probe("") && m.optional_pin_room() == 44 * GiB, "pending commitments limit optional pins");
++    put("meminfo", "MemTotal: 134217728 kB\nMemAvailable: 104857600 kB\n");
++    require(probe("") && m.optional_pin_room() == 0, "unknown commitments disable optional pins");
+     // no cgroup line at all: MemAvailable alone
+     require(probe("") && m.available == 100 * GiB && m.cgroup_limit == ~0ull &&
+                 m.host_available == 100 * GiB && m.host_pinnable == 100 * GiB && m.cgroup_available == ~0ull,
+diff --git a/tests/model/memory_plan_test.cpp b/tests/model/memory_plan_test.cpp
+index 604d5d0d7..0761a254d 100644
+--- a/tests/model/memory_plan_test.cpp
++++ b/tests/model/memory_plan_test.cpp
+@@ -6,6 +6,7 @@
+ #include "basalt/model/memory_plan.hpp"
+ #include "basalt/models/qwen4exp/decode/gdn_split_plan.hpp"
+ #include "peer_keep.hpp"
++#include "ple_auto.hpp"
+ 
+ #include <algorithm>
+ #include <cstdio>
+@@ -56,6 +57,10 @@ public:
+         c.total = ask.cards[0].total;
+         c.reserve = 1024 * kMiB;
+         c.weights = 8192 * kMiB;
++        if (ask.req.ple_io == "vram") {
++            c.ple = 5ull << 30;   // a payload over 32 bits, included in weights
++            p.host.ple_mode = "vram";
++        }
+         c.kv_per_token = ask.kv == "fp8" ? 32768 : 65536;
+         c.kv = c.kv_full = c.kv_per_token * (uint64_t) ask.context;
+         const uint64_t need = c.reserve + c.weights + c.kv;
+@@ -250,7 +255,58 @@ public:
+ 
+ }  // namespace
+ 
++static void auto_ple_test() {
++    MemoryAsk ask;
++    ask.cards.resize(1);
++    ask.req.ple_io = "auto";
++    ask.host_available = ask.optional_pin_room = 100;
++    MemoryPlan gpu, ram;
++    gpu.cards.resize(1);
++    gpu.cards[0].ple = 60;
++    gpu.experts_total = gpu.cards[0].experts = gpu.cards[0].experts_full = 8;
++    gpu.host.ple_mode = "vram";
++    ram.host.ple_mode = "ram";
++    ram.host.ple = 60;
++    ram.host.expert_bytes = 20;
++    ram.host.pinned = 10;
++    const auto mode = [&](bool unified = false) {
++        return basalt::models::qwen4exp::plan_auto_ple(ask, 10, unified, [&](const MemoryAsk& a, MemoryPlan& p) {
++            CHECK(a.reads == ask.reads);
++            if (a.req.ple_io == "vram") p = gpu;
++            else if (a.req.ple_io == "ram") p = ram;
++            else p.host.ple_mode = a.req.ple_io;
++        }).host.ple_mode;
++    };
++    CHECK(mode() == "vram");
++    CHECK(mode(true) == "direct");
++    gpu.cards[0].experts_full = 7;
++    CHECK(mode() == "ram");   // exact fit including the reserve
++    ask.optional_pin_room = 99;
++    CHECK(mode() == "direct");
++    ask.optional_pin_room = 0;
++    CHECK(mode() == "direct");
++    ask.optional_pin_room = 100;
++    ask.host_available = 99;
++    CHECK(mode() == "direct");
++    ask.host_available = 5;
++    CHECK(mode() == "direct");
++    ask.host_available = 100;
++    gpu.cards[0].experts_full = 8;
++    gpu.reason = "unsupported table format";
++    CHECK(mode() == "ram");
++    ram.why = "no space for the mapping";
++    CHECK(mode() == "direct");
++    gpu.reason.clear();
++    ram.why.clear();
++    ask.cards.resize(2);
++    CHECK(mode() == "ram");
++    ram.host.ple = 0;
++    CHECK(mode() == "direct");
++    CHECK(ask.req.ple_io == "auto");
++}
++
+ int main() {
++    auto_ple_test();
+     // a cudaMalloc's device memory: whole 2 MiB pages past 1 MiB, 512-byte steps of shared pages below
+     CHECK(basalt::core::cuda_malloc_bytes(4) == 512 && basalt::core::cuda_malloc_bytes(513) == 1024);
+     CHECK(basalt::core::cuda_malloc_bytes(1ull << 20) == 1ull << 20 && basalt::core::cuda_malloc_bytes((1ull << 20) + 1) == 2ull << 20);
+@@ -287,6 +343,14 @@ int main() {
+     }
+ 
+     const Planner planner;
++    {
++        auto a = ask("fp16", 32768);
++        a.req.ple_io = "vram";
++        const auto j = memory_json(planner, a);
++        CHECK(has(j, "\"ple_mode\":\"vram\",\"ple\":0"));
++        CHECK(has(j, "\"weights\":8589934592,\"ple\":5368709120"));
++        CHECK(has(j, "\"used\":12884901888"));
++    }
+     // 32768 tokens of fp16: 2 GiB of KV, 5 GiB left for 160 experts' room, all 64 held
+     {
+         const std::string j = memory_json(planner, ask("fp16", 32768));
+diff --git a/tests/models/qwen4exp/kernels/ple_dev_parity.cpp b/tests/models/qwen4exp/kernels/ple_dev_parity.cpp
+index 5ae018864..480e6196d 100644
+--- a/tests/models/qwen4exp/kernels/ple_dev_parity.cpp
++++ b/tests/models/qwen4exp/kernels/ple_dev_parity.cpp
+@@ -25,25 +25,43 @@ int main(int argc, char** argv) {
+     PleTable table;
+     PleIoOptions io;
+     io.mode = PleIo::Mmap;
+-    io.lock = true;
++    const bool vram = argc == 4 && std::string(argv[3]) == "vram";
++    io.lock = !vram;   // CPU reference reads only the sampled rows via the file mapping
+     io.consts = consts;
+     std::string err;
+     if (!table.open(argv[1], err, io)) { std::fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
+     std::string why;
+-    const PleDev* d = ple_dev_get(table, consts, why);
++    PleTable resident;
++    if (vram) {
++        io.mode = PleIo::Vram;
++        if (!resident.open(argv[1], err, io)) { std::fprintf(stderr, "VRAM: %s\n", err.c_str()); return 1; }
++        const auto* dev = resident.vram();
++        cudaPointerAttributes attr{};
++        PleHostView host{};
++        if (!dev || !resident.is_open() || resident.host_view(host) || resident.ram_staged() ||
++            resident.rows() != table.rows() || dev->n_rows != table.rows() || resident.cache_rows() ||
++            cudaPointerGetAttributes(&attr, dev->rows) != cudaSuccess ||
++            attr.type != cudaMemoryTypeDevice || attr.device != 0 || n_win < 1) {
++            std::fprintf(stderr, "full table device allocation check failed\n");
++            return 1;
++        }
++        std::printf("GPU %d, entire %s PLE table in VRAM: %llu bytes\n", attr.device, resident.format(),
++                    (unsigned long long) dev->n_rows * dev->row_bytes);
++    }
++    const PleDev* d = vram ? resident.vram() : ple_dev_get(table, consts, why);
+     if (d == nullptr) { std::fprintf(stderr, "no device gather: %s\n", why.c_str()); return 1; }
+-    const int hd = table.head_dim(), W = PLE_N_HEADS * hd, MT = 8;
++    const int hd = table.head_dim(), W = PLE_N_HEADS * hd, MT = 2048;
+     int32_t *tok = nullptr, *prev = nullptr;
+     float* out = nullptr;
+-    cudaMalloc((void**) &tok, MT * 4);
+-    cudaMallocHost((void**) &prev, 64);
+-    cudaMalloc((void**) &out, (size_t) MT * W * 4);
++    if (cudaMalloc((void**) &tok, (MT + 2) * 4) != cudaSuccess ||
++        cudaMallocHost((void**) &prev, 64) != cudaSuccess ||
++        cudaMalloc((void**) &out, (size_t) MT * W * 4) != cudaSuccess) return 1;
+     std::vector<float> want((size_t) MT * W), got((size_t) MT * W);
+     std::vector<uint32_t> rows((size_t) MT * PLE_N_HEADS);
+     std::mt19937 rng(7);
+     long bad = 0;
+     for (int w = 0; w < n_win; ++w) {
+-        const int T = 1 + (int) (rng() % MT);
++        const int T = vram && w == 0 ? MT : 1 + (int) (rng() % 8);
+         auto pick = [&]() -> int32_t {
+             const uint32_t r = rng() % 100;
+             return r < 3 ? -1 : r < 6 ? consts.eos : (int32_t) (rng() % 248320);
+@@ -59,8 +77,15 @@ int main(int argc, char** argv) {
+         if (!table.gather_batch(rows.data(), (size_t) T, want.data(), err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+         prev[0] = p[0];
+         prev[1] = p[1];
+-        cudaMemcpy(tok, t, (size_t) T * 4, cudaMemcpyHostToDevice);
+-        ple_dev_gather(*d, tok, prev, T, out, nullptr);
++        if (cudaMemcpy(tok, p, 8, cudaMemcpyHostToDevice) != cudaSuccess ||
++            cudaMemcpy(tok + 2, t, (size_t) T * 4, cudaMemcpyHostToDevice) != cudaSuccess) return 1;
++        if (vram && (w % 3 == 0)) {
++            const int first = T > 1 ? T / 2 : T;
++            ple_dev_gather(*d, tok + 2, tok, first, out, nullptr);
++            if (T > first) ple_dev_gather(*d, tok + 2 + first, tok + first, T - first, out + first * W, nullptr);
++        } else if (vram && (w % 3 == 1)) {
++            for (int i = 0; i < T; ++i) ple_dev_gather(*d, tok + 2 + i, tok + i, 1, out + i * W, nullptr);
++        } else ple_dev_gather(*d, tok + 2, prev, T, out, nullptr);
+         if (cudaMemcpy(got.data(), out, (size_t) T * W * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+             std::fprintf(stderr, "device: %s\n", cudaGetErrorString(cudaGetLastError()));
+             return 1;
+@@ -68,5 +93,10 @@ int main(int argc, char** argv) {
+         if (std::memcmp(want.data(), got.data(), (size_t) T * W * 4) != 0) ++bad;
+     }
+     std::printf("ple_dev_parity %s: %d windows, %ld differ\n", table.format(), n_win, bad);
++    cudaFree(tok);
++    cudaFreeHost(prev);
++    cudaFree(out);
++    resident.close();
++    if (resident.is_open() || resident.vram()) return 1;
+     return bad == 0 ? 0 : 1;
+ }
+diff --git a/tests/platform/memory_test.cpp b/tests/platform/memory_test.cpp
+index 81e5bb3d2..ad07d36b2 100644
+--- a/tests/platform/memory_test.cpp
++++ b/tests/platform/memory_test.cpp
+@@ -89,6 +89,16 @@ int ram_reserve_cases() {
+         std::printf("ram guard %-62s -> %s%s\n", c.what, got ? "stop" : "run", got == c.low ? "" : "   <-- WRONG");
+         fail |= got != c.low;
+     }
++    HostMemory m;
++    m.pinnable = gib(60);
++    m.set_commitment(gib(64), gib(20));
++    check("committed but not resident", m.optional_pin_room() / G, 44);
++    m.pinnable = gib(44);
++    check("resident commitment counted once", m.optional_pin_room() / G, 44);
++    m.pinnable = gib(32);
++    check("pin limit below remaining commitment", m.optional_pin_room() / G, 32);
++    m.set_commitment(gib(64), gib(70));
++    check("overcommitted", m.optional_pin_room() / G, 0);
+     // A successful reading with no headroom must still reach the hard floor.
+     fail |= capped_commit_available(gib(20), gib(4)) != gib(4);
+     fail |= capped_commit_available(gib(4), gib(20)) != gib(4);
+diff --git a/tests/program/flag_table_test.py b/tests/program/flag_table_test.py
+index 6eb53f8db..8feea323d 100644
+--- a/tests/program/flag_table_test.py
++++ b/tests/program/flag_table_test.py
+@@ -49,6 +49,10 @@ CASES = [
+     ("-", ["--gap-warnings=5"], None, "diag.gap_warnings_bar_ms=5"),                  # --flag=VALUE where the flag reads it
+     ("-", ["--max-new=5"], 2, "unknown argument: --max-new=5"),
+     ("-", ["-h"], 0, "basalt --model FILE.basalt"),
++    ("qwen4exp", [], None, 'ple_io="direct"'),
++    ("qwen4exp", ["--ple-io"], 2, "--ple-io needs a value"),
++    ("qwen4exp", ["--ple-io", "auto"], None, 'ple_io="auto"'),
++    ("qwen4exp", ["--ple-io", "vram"], None, 'ple_io="vram"'),
+     ("qwen4exp", ["--ple-io", "ram"], None, 'ple_io="ram"'),                          # a flag of some models
+     ("qwen4exp", [], None, "ple_io_given=false"),
+     ("qwen4exp", ["--ple-io", "direct"], None, "ple_io_given=true"),

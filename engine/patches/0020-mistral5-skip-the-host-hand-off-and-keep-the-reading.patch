@@ -1,0 +1,258 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:25:07 +0100
+Subject: [PATCH 20/44] mistral5: skip the host hand-off and keep the reading
+ buffers when every expert is on the card
+
+With all experts on the card, windows no longer ring the doorbell, merge host rows or read back the choice log,
+and a finished read leaves its buffers open for the next turn (up to kHomeChunk rows, room the memory plan keeps
+free anyway). Context growth, SLEEP, images and lending take the buffers back first.
+
+Based on jesdga95/basalt#3087 for the hand-off.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/models/mistral5/experts.cpp        | 19 +++++++++----
+ src/models/mistral5/experts.hpp        |  2 ++
+ src/models/mistral5/prompt.cpp         | 38 ++++++++++++++++++++++++--
+ src/models/mistral5/prompt.hpp         |  4 +++
+ src/models/mistral5/session_decode.cpp |  4 ++-
+ src/models/mistral5/session_prompt.cpp |  1 +
+ src/models/mistral5/session_state.cpp  |  6 ++++
+ 7 files changed, 66 insertions(+), 8 deletions(-)
+
+diff --git a/src/models/mistral5/experts.cpp b/src/models/mistral5/experts.cpp
+index 22d344114..ddea56247 100644
+--- a/src/models/mistral5/experts.cpp
++++ b/src/models/mistral5/experts.cpp
+@@ -414,7 +414,10 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
+     return out;
+ }
+ 
+-bool TierExperts::off_card() const { return impl_->off; }
++// Every expert on the card: windows skip the doorbell, the merges and the choice log. SLEEP and lending rewrite the tables
++// (prompt_begin), and the windows' graphs are keyed on all_on_card().
++bool TierExperts::off_card() const { return impl_->off && !impl_->residency.all_on_card; }
++bool TierExperts::doorbell() const { return impl_->off; }
+ bool TierExperts::all_on_card() const { return impl_->residency.all_on_card; }
+ const unsigned long long* TierExperts::tab(int l) const { return impl_->d_tab + (size_t) l * impl_->n_expert; }
+ 
+@@ -424,7 +427,7 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft
+     Impl& p = *impl_;
+     if (!p.off) return true;
+     if (failed(err)) return false;
+-    p.wake();
++    if (off_card()) p.wake();
+     // The drafter uses the final layer. Only earlier layers promote experts, within their own
+     // slots. With its table still current, leave those copies in flight until the next window.
+     if (draft && p.tables && p.tier->peers().empty() && !p.tier->tier_failed() && p.same_backing() &&
+@@ -434,7 +437,10 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft
+             std::equal(res.end() - p.n_expert, res.end(), p.seen_res.end() - p.n_expert))
+             return true;
+     }
+-    return p.ready(stream, err, true);
++    const bool was_off = off_card();
++    if (!p.ready(stream, err, true)) return false;
++    if (!was_off && off_card()) p.wake();
++    return true;
+ }
+ 
+ bool TierExperts::launch_peers(int rows, std::string& err) {
+@@ -486,7 +492,7 @@ void TierExperts::merge(int l, int rows, float* out, cudaStream_t stream, const
+ 
+ void TierExperts::issue_copies() {
+     Impl& p = *impl_;
+-    if (!p.off) return;
++    if (!off_card()) return;
+     // the window before's choices, read while this window runs (its own log lands after its kernels, end_window)
+     if (std::string err; !p.learn(err)) p.fail(err);
+     for (int l = 0; l < p.learn_layers; ++l)
+@@ -495,7 +501,10 @@ void TierExperts::issue_copies() {
+ 
+ void TierExperts::end_window(int rows, cudaStream_t stream) {
+     Impl& p = *impl_;
+-    if (!p.off) return;
++    if (!off_card()) {
++        p.log_rows = 0;
++        return;
++    }
+     p.log_rows = rows;
+     if (p.direct_on) {
+         if (std::string e; !p.pd->settle(e)) p.fail(e);
+diff --git a/src/models/mistral5/experts.hpp b/src/models/mistral5/experts.hpp
+index b5841c363..8511d1a67 100644
+--- a/src/models/mistral5/experts.hpp
++++ b/src/models/mistral5/experts.hpp
+@@ -37,6 +37,8 @@ public:
+     bool off_card() const;
+     /// Every expert of every layer in the current tables resides on the main card.
+     bool all_on_card() const;
++    /// The hand-off to the host exists, even while every expert is on the card.
++    bool doorbell() const;
+     /// Layer l's device table: n_expert blob addresses on the card, 0 off it.
+     const unsigned long long* tab(int l) const;
+ 
+diff --git a/src/models/mistral5/prompt.cpp b/src/models/mistral5/prompt.cpp
+index bf1e5beda..d67e02168 100644
+--- a/src/models/mistral5/prompt.cpp
++++ b/src/models/mistral5/prompt.cpp
+@@ -22,6 +22,7 @@
+ #include <cublas_v2.h>
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <numeric>
+ 
+ namespace basalt::models::mistral5 {
+@@ -292,11 +293,30 @@ void PromptPath::use(int s) {
+     w_->io = tail ? tail_io_ : pass_io_[(size_t) s];
+ }
+ 
++// BASALT_MISTRAL5_PROMPT_KEEP=0 gives the buffers back after every read.
++static bool keep_open() {
++    static const bool on = [] {
++        const char* v = std::getenv("BASALT_MISTRAL5_PROMPT_KEEP");
++        return !v || std::string(v) != "0";
++    }();
++    return on;
++}
++
+ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
+     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
+     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
+     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
+     if (began_ && rows_ >= want) return true;
++    if (parked_) {
++        // The buffers and the experts' tables of the read before still stand while nothing moved in the tier.
++        if (rows_ >= want && m_.experts()->all_on_card() && m_.tier()->lent_bytes() == 0) {
++            parked_ = false;
++            began_ = true;
++            return true;
++        }
++        cudaStreamSynchronize(st);
++        unpark();
++    }
+     if (began_ && !end(st, err)) return false;
+     rows_ = want;
+     const Geometry& g = m_.geo();
+@@ -547,17 +567,31 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
+ bool PromptPath::end(cudaStream_t st, std::string& err) {
+     if (!began_) return true;
+     began_ = false;
+-    cudaStreamSynchronize(st);
++    cudaStreamSynchronize(st);   // the next read may come from another session's stream
++    // With every expert on the card nothing was borrowed, and the memory plan keeps kHomeChunk rows' room free anyway:
++    // the buffers stay open for the next turn's read. Context growth takes them back first (Session::ensure).
++    if (stage_n_ == 0 && pass_streams_.size() == 1 && !tail_streams_ && rows_ <= kHomeChunk && keep_open() &&
++        m_.experts()->all_on_card() && m_.tier()->lent_bytes() == 0) {
++        parked_ = true;
++        return true;
++    }
+     free_all();
+     return restore_tier(st, err);
+ }
+ 
++void PromptPath::unpark() {
++    if (!parked_) return;
++    parked_ = false;
++    free_all();
++}
++
+ uint64_t PromptPath::held_bytes() const {
+-    if (!began_) return 0;
++    if (!began_ && !parked_) return 0;
+     return work_bytes(rows_) + (staging_ ? staging_bytes() : 0);
+ }
+ 
+ bool PromptPath::restore_tier(cudaStream_t st, std::string& err) {
++    unpark();   // the copies' addresses may change under the buffers' tables
+     core::ExpertTier* tier = m_.tier();
+     // Only a capacity shortfall can leave the copies lent. Decode windows can still read the experts from RAM.
+     bool no_room = false;
+diff --git a/src/models/mistral5/prompt.hpp b/src/models/mistral5/prompt.hpp
+index 878b27f8d..fa841598c 100644
+--- a/src/models/mistral5/prompt.hpp
++++ b/src/models/mistral5/prompt.hpp
+@@ -112,6 +112,9 @@ public:
+     bool end(cudaStream_t st, std::string& err);
+     /// Restore borrowed expert storage and publish the tables after a prompt, image or KV allocation.
+     bool restore_tier(cudaStream_t st, std::string& err);
++    /// Give back the buffers a finished read left open for the next one (end). Nothing while a read is open.
++    void unpark();
++    bool parked() const { return parked_; }
+     bool began() const { return began_; }
+     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
+     uint64_t held_bytes() const;
+@@ -167,6 +170,7 @@ private:
+     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
+     PromptBuffers bufs_;
+     bool began_ = false;
++    bool parked_ = false;               // the last read's buffers are still open: every expert is on the card
+     int rows_ = 0;                      // the open buffers' rows
+     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
+     // the buffers of the products
+diff --git a/src/models/mistral5/session_decode.cpp b/src/models/mistral5/session_decode.cpp
+index e67c4eb93..2b57f1b6c 100644
+--- a/src/models/mistral5/session_decode.cpp
++++ b/src/models/mistral5/session_decode.cpp
+@@ -7,6 +7,7 @@
+ #include "basalt/core/window_sync.hpp"
+ #include "basalt/kernels/logprobs.hpp"
+ #include "models/mistral5/experts.hpp"
++#include "models/mistral5/prompt.hpp"
+ 
+ #include <algorithm>
+ 
+@@ -98,7 +99,7 @@ std::string Session::info_words() const {
+ 
+ Session::ExpertCounts Session::expert_counts() const {
+     const core::ExpertTier* t = m_.tier();
+-    if (t && m_.experts()->off_card()) return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups()};
++    if (t && m_.experts()->doorbell()) return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups()};
+     return {lookups_, lookups_, 0, 0};
+ }
+ 
+@@ -119,6 +120,7 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
+     core::ExpertTier* t = m_.tier();
+     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
+     if (!prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
++    prompt_->unpark();
+     if (!m_.experts()->prompt_begin(stream_, e) || cudaStreamSynchronize(stream_) != cudaSuccess)
+         return {model::Status::Error, "mistral5: " + e};
+     if (low) {
+diff --git a/src/models/mistral5/session_prompt.cpp b/src/models/mistral5/session_prompt.cpp
+index e58fe80c9..55404be7b 100644
+--- a/src/models/mistral5/session_prompt.cpp
++++ b/src/models/mistral5/session_prompt.cpp
+@@ -191,6 +191,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
+     ImageEncoder& enc = m_.encoder();
+     if (!enc.staged()) return {model::Status::NotImplemented, "mistral5: started without --vision"};
+     if (std::string e; !prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
++    prompt_->unpark();
+     const int E = g_.n_embd;
+     std::vector<float> brk((size_t) E), end((size_t) E);
+     std::vector<uint16_t> raw((size_t) E);
+diff --git a/src/models/mistral5/session_state.cpp b/src/models/mistral5/session_state.cpp
+index 838c0159e..20df91736 100644
+--- a/src/models/mistral5/session_state.cpp
++++ b/src/models/mistral5/session_state.cpp
+@@ -63,6 +63,11 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
+             err = "the caches cannot grow to " + std::to_string(positions) + " positions: " + e;
+             return false;
+         }
++        if (prompt_->parked()) {   // the last read's buffers go first
++            if (cudaStreamSynchronize(stream_) != cudaSuccess) return false;
++            prompt_->unpark();
++            continue;
++        }
+         const KvEnsureStep step = kv_ensure_next_step(st, tier->frozen(), has_homes, tier->partial_lend(), prompt_room);
+         if (step == KvEnsureStep::DropPromptRoom) {
+             st.keep_prompt = false;
+@@ -79,6 +84,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
+             return false;
+         }
+         if (!prompt_end(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
++        prompt_->unpark();
+         if (step == KvEnsureStep::Shrink) {
+             tier->shrink();
+             st.shrunk = true;

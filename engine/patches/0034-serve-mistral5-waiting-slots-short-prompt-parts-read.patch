@@ -1,0 +1,452 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:49:35 +0100
+Subject: [PATCH 34/44] serve, mistral5: waiting slots' short prompt parts read
+ as one forward
+
+Slots admitted together each read their addition alone, and each read brings nearly every expert in from memory.
+Their parts are now left to the slots (BSlot::pend) and read by the next round in one chunk of the prompt path:
+the products, the router and the experts run once over every row, the recurrence, caches and sparse attention on
+each session's own state. BASALT_PROMPT_GROUP=0 turns it off.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ include/basalt/model/adapter.hpp           |  10 ++
+ src/models/mistral5/prompt.cpp             |  10 ++
+ src/models/mistral5/prompt.hpp             |   2 +
+ src/models/mistral5/session_forward.cpp    |  35 ++++---
+ src/models/mistral5/session_internal.hpp   |   3 +
+ src/models/mistral5/session_prompt.cpp     | 101 +++++++++++++++++++++
+ src/program/serve/batch_round.cpp          |  63 +++++++++++++
+ src/program/serve/request.hpp              |   2 +
+ src/program/serve/session_request_read.cpp |   6 +-
+ src/program/serve/slot_window.cpp          |   2 +-
+ src/program/serve/slot_window.hpp          |   1 +
+ src/program/serve/state.hpp                |   1 +
+ 12 files changed, 222 insertions(+), 14 deletions(-)
+
+diff --git a/include/basalt/model/adapter.hpp b/include/basalt/model/adapter.hpp
+index 5ca245240..e47a558f9 100644
+--- a/include/basalt/model/adapter.hpp
++++ b/include/basalt/model/adapter.hpp
+@@ -371,6 +371,16 @@ public:
+     /// read runs a longer prompt as chunks returns the rows its read runs as windows, so the fold takes only the prompts its
+     /// solo read cuts the same way.
+     virtual int64_t prompt_fold_read_limit() const { return INT64_MAX; }
++    /// The most rows prefill_group reads in one forward (0: the model has none). A short prompt part beside other waiting
++    /// requests is then left to its slot (BSlot::pend), and the next round reads every such part of the slots together.
++    virtual int prompt_group_rows() const { return 0; }
++    /// Read a part of each session's prompt, all in one forward: afterwards every session is as its own prefill_chunk
++    /// leaves it. By default one after the other.
++    virtual Result prefill_group(ModelSession* const* ss, const PrefillRequest* rq, int n) {
++        for (int i = 0; i < n; ++i)
++            if (Result r = ss[i]->prefill_chunk(rq[i]); !r.ok()) return r;
++        return {};
++    }
+     /// With prompt folding on: true when a slot's forced prompt rows ask for no head (their picks are never used).
+     virtual bool prompt_fold_headless() const { return false; }
+     /// Rows the first decode window of a request may hold when it reads a prompt's tail (the rows past a turn checkpoint).
+diff --git a/src/models/mistral5/prompt.cpp b/src/models/mistral5/prompt.cpp
+index d67e02168..e4f7a716f 100644
+--- a/src/models/mistral5/prompt.cpp
++++ b/src/models/mistral5/prompt.cpp
+@@ -619,6 +619,16 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
+     cudaEventRecord(staged_, st);
+ }
+ 
++void PromptPath::stage_rows(const int32_t* tokens, const int32_t* positions, int rows, cudaStream_t st) {
++    cudaEventSynchronize(staged_);
++    std::copy(tokens, tokens + rows, io_h_);
++    std::copy(positions, positions + rows, io_h_ + kMaxChunk);
++    Work& w = *w_;
++    cudaMemcpyAsync(w.io, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
++    cudaMemcpyAsync(w.io + w.R, io_h_ + kMaxChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
++    cudaEventRecord(staged_, st);
++}
++
+ void PromptPath::issue(int l, int rows) {
+     const int b = l & 1;
+     const uint64_t slot = m_.stage_slot();
+diff --git a/src/models/mistral5/prompt.hpp b/src/models/mistral5/prompt.hpp
+index fa841598c..6c2439a4f 100644
+--- a/src/models/mistral5/prompt.hpp
++++ b/src/models/mistral5/prompt.hpp
+@@ -122,6 +122,8 @@ public:
+ 
+     /// The chunk's tokens (null: picture rows) and positions pos0.. to the work's io.
+     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
++    /// The same for rows of several sessions: their tokens and positions, a row each.
++    void stage_rows(const int32_t* tokens, const int32_t* positions, int rows, cudaStream_t st);
+     /// Prepare the staging buffers for a pass.
+     void start(cudaStream_t st);
+     /// y [rows][m.rows] = x [rows][m.K] . m^T on the product path of the matrix's format. Null x uses input_planes().
+diff --git a/src/models/mistral5/session_forward.cpp b/src/models/mistral5/session_forward.cpp
+index e12bfb2b2..3a36be1e6 100644
+--- a/src/models/mistral5/session_forward.cpp
++++ b/src/models/mistral5/session_forward.cpp
+@@ -188,9 +188,20 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
+             gdp_scan(conv, ab, abw, st, rows == 1 ? st : gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);   // one row: in place
+         }
+     } else {
+-        gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
++        // A group read's rows are several sessions': each segment on its own session's history and state. Every segment's
++        // convolution ends before the first scan writes, as w.conv and w.go may share memory.
++        const Seg one{this, 0, rows, 0, 0};
++        const Seg* sg = batch ? segs_.data() : &one;
++        const int nseg = batch ? (int) segs_.size() : 1;
++        for (int i = 0; i < nseg; ++i)
++            gdp_conv_prompt(w.proj + sg[i].row0 * P, P, b.gdp.conv, batch ? sg[i].s->gconv_ + (size_t) b.state * (s.conv - 1) * cc : cst,
++                            sg[i].rows, s, w.conv, ab + sg[i].row0 * lab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
+         gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
+-        gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
++        for (int i = 0; i < nseg; ++i) {
++            float* own = batch ? sg[i].s->gs_ + (size_t) b.state * sf : st;
++            gdp_scan_prompt(w.proj + sg[i].row0 * P, P, ab + sg[i].row0 * lab, lab, own, own, sg[i].rows, s,
++                            w.go + (size_t) sg[i].row0 * s.out_cols(), stream_);
++        }
+     }
+     const bool chunk = w.prompt_rows(rows);
+     const bool mx_chunk = chunk && b.gdp.out.prompt().type == 46;
+@@ -240,12 +251,12 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
+     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
+     const bool use_q8 = !w.prompt_rows(rows);
+     const size_t q8_row_bytes = (size_t) g_.n_head * (size_t) (g_.head_dim / 32) * 36;
+-    const auto attend = [&](const SdsaCache& sc, int row0, int nrows, int64_t kb) {
++    const auto attend = [&](const SdsaCache& sc, int row0, int nrows, int64_t kb, int64_t backed) {
+         uint32_t* k_panels = nullptr;
+         float* q_panels = nullptr;
+-        const int64_t pos_end = std::min(kb, backed_);
+-        if (!use_q8 && prompt_ && row0 == 0 && segs_.empty() && &w == &prompt_->work())
+-            prompt_->prepare_idx_panels(sc, pos_end, w.qf, nrows, H, k_panels, q_panels, stream_);
++        const int64_t pos_end = std::min(kb, backed);
++        if (!use_q8 && prompt_ && &w == &prompt_->work())   // the segment's own panels: its rows count from row0
++            prompt_->prepare_idx_panels(sc, pos_end, w.qf + (size_t) row0 * H * g_.idx_dim, nrows, H, k_panels, q_panels, stream_);
+         const int nr_panel = (nrows / 32) * 32;
+         const int limit = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(kb, 1)));
+         const int pass = !use_q8 && nrows > limit ? sdsa_pass_rows(limit, stream_) : limit;
+@@ -256,8 +267,8 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
+             const int gn = std::min(group, row0 + nrows - g0);
+             for (int r0 = g0; r0 < g0 + gn; r0 += pass) {   // the scores' scratch holds a pass
+                 const int n = std::min(pass, g0 + gn - r0);
+-                const int lead = (k_panels && q_panels) ? std::min(n, (32 - (r0 & 31)) & 31) : n;
+-                const int p_off = r0 + lead;
++                const int lead = (k_panels && q_panels) ? std::min(n, (32 - ((r0 - row0) & 31)) & 31) : n;
++                const int p_off = r0 - row0 + lead;   // from the segment's first row
+                 const int n_panel = (k_panels && q_panels && p_off < nr_panel)
+                                         ? (std::min(n - lead, nr_panel - p_off) / 32) * 32
+                                         : 0;
+@@ -265,7 +276,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
+                     if (lead > 0)
+                         idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, lead, H, g_.top_k,
+                                    sc, kb, w.scores, kb, stream_);
+-                    idx_panel_scores(q_panels + (size_t) p_off * g_.idx_dim, w.qw + (size_t) p_off * H, pos + p_off,
++                    idx_panel_scores(q_panels + (size_t) p_off * g_.idx_dim, w.qw + (size_t) (row0 + p_off) * H, pos + row0 + p_off,
+                                      n_panel, g_.top_k, k_panels, (int) pos_end, w.scores + (size_t) lead * kb, kb, stream_);
+                     const int done = lead + n_panel;
+                     if (done < n)
+@@ -288,7 +299,9 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
+         }
+     };
+     if (segs_.empty() || state == -1) {
+-        attend(c, 0, rows, keys);
++        attend(c, 0, rows, keys, backed_);
++    } else if (w.prompt_rows(rows)) {   // a group read: each segment's rows on its own session's cache
++        for (const Seg& sg : segs_) attend(seg_cache(sg, state), sg.row0, sg.rows, sg.keys, sg.s->backed_);
+     } else {
+         // each segment's indexer picks into its rows of w.sel, then one attention over every row, each on its own
+         // session's cache (the batch's row table): a row's chunks and merge are what its own window's are
+@@ -517,7 +530,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
+     }
+     float* hn = window && segs_.empty() ? tap_ : w.hn;
+     step({m_.readout(), m_.output_norm(), hn, nullptr}, {}, 1);
+-    if (!segs_.empty()) {   // a batch window: each segment's taps to its session, every row's logits to the shared rows
++    if (window && !segs_.empty()) {   // a batch window: each segment's taps to its session, every row's logits to the shared rows
+         for (const Seg& sg : segs_)
+             cudaMemcpyAsync(sg.s->tap_, w.hn + (size_t) sg.row0 * E, (size_t) sg.rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
+         if (head > 0) mx8(w, m_.head(), w.hn, rows, m_.batch().logits);
+diff --git a/src/models/mistral5/session_internal.hpp b/src/models/mistral5/session_internal.hpp
+index 01f99d034..fc06757ab 100644
+--- a/src/models/mistral5/session_internal.hpp
++++ b/src/models/mistral5/session_internal.hpp
+@@ -173,6 +173,9 @@ public:
+     bool prompt_fold_with_company() const override { return true; }
+     int64_t prompt_fold_read_limit() const override { return chunk_from(); }
+     bool prompt_fold_headless() const override { return true; }
++    // several slots' short parts as one chunk of the prompt path; with experts off the card a chunk copies them all in
++    int prompt_group_rows() const override;
++    model::Result prefill_group(model::ModelSession* const* ss, const model::PrefillRequest* rq, int n) override;
+     bool copy_drafts() const override { return true; }
+     std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
+     // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's
+diff --git a/src/models/mistral5/session_prompt.cpp b/src/models/mistral5/session_prompt.cpp
+index 55404be7b..69012bc31 100644
+--- a/src/models/mistral5/session_prompt.cpp
++++ b/src/models/mistral5/session_prompt.cpp
+@@ -4,11 +4,13 @@
+ #include "basalt/core/device_copy.hpp"
+ #include "basalt/core/expert_tier.hpp"
+ #include "basalt/core/gpu_mem_info.hpp"
++#include "basalt/kernels/row_norm.hpp"
+ #include "models/mistral5/experts.hpp"
+ #include "models/mistral5/pass_plan.hpp"
+ #include "models/mistral5/prompt.hpp"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <cstring>
+ 
+ namespace basalt::models::mistral5 {
+@@ -185,6 +187,105 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
+     return {};
+ }
+ 
++int Session::prompt_group_rows() const {
++    static const bool on = [] {   // BASALT_PROMPT_GROUP=0: every slot reads its own prompt
++        const char* v = std::getenv("BASALT_PROMPT_GROUP");
++        return !v || std::string(v) != "0";
++    }();
++    return on && m_.experts()->all_on_card() && m_.batch_rows() > 0 ? PromptPath::kHomeChunk : 0;
++}
++
++// Several sessions' prompt parts as one chunk. The products, the router and the experts run once over every row, so their
++// weights are read once for the group; each segment's recurrence, caches and sparse attention are its own session's
++// (segs_). Without room for the group's buffers the parts are read one after the other.
++model::Result Session::prefill_group(model::ModelSession* const* ss, const model::PrefillRequest* rq, int n) {
++    int rows = 0;
++    bool wide = n > 1;
++    for (int i = 0; i < n; ++i) {
++        rows += rq[i].n_tokens;
++        wide = wide && rq[i].n_tokens >= g_.gdp.conv - 1 && rq[i].pos + rq[i].n_tokens <= m_.context();
++    }
++    if (!wide || rows <= kRows || rows > PromptPath::kHomeChunk) return model::ModelSession::prefill_group(ss, rq, n);
++    const auto fail = [&](const std::string& e) {
++        segs_.clear();
++        return model::Result{model::Status::Error, "mistral5: " + e};
++    };
++    std::string err;
++    for (int i = 0; i < n; ++i) {
++        Session& s = *static_cast<Session*>(ss[i]);
++        const int64_t pos = rq[i].pos;
++        if (s.stale_ && pos > 0) return stale();
++        if (model::Result b = s.ensured(pos + rq[i].n_tokens); !b.ok()) return b;
++        s.stale_ = true;   // until the rows are in
++        if (!s.settle(pos, err)) return fail(err);
++        s.hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) s.hist_.size()));
++        m_.draft_ctx(rq[i].tokens, rq[i].n_tokens, -1, stream_);
++    }
++    bool windows = false;
++    prompt_->ride(0);
++    if (!prompt_->begin(stream_, rows, windows, err)) return fail(err);
++    if (windows || prompt_->chunk_rows() < rows) {   // settled above: each part's own read starts from there
++        for (int i = 0; i < n; ++i) static_cast<Session*>(ss[i])->stale_ = false;
++        return model::ModelSession::prefill_group(ss, rq, n);
++    }
++    std::vector<int32_t> tok, at, next;
++    segs_.clear();
++    for (int i = 0; i < n; ++i) {
++        const int row0 = (int) tok.size(), m = rq[i].n_tokens;
++        const int64_t pos = rq[i].pos;
++        segs_.push_back({static_cast<Session*>(ss[i]), row0, m, pos, keys_of(pos + m - 1)});
++        tok.insert(tok.end(), rq[i].tokens, rq[i].tokens + m);
++        for (int r = 0; r < m; ++r) at.push_back((int32_t) (pos + r));
++    }
++    Work& w = prompt_->work();
++    const int E = g_.n_embd;
++    try {
++        prompt_->use(0);
++        prompt_->stage_rows(tok.data(), at.data(), rows, stream_);
++        embed_streams(m_.embedding(), w.io, rows, E, w.streams, stream_);
++        prompt_->start(stream_);
++        body(w, rows, 0, 0, false);
++        const std::vector<Seg> segs = std::move(segs_);
++        segs_.clear();
++        if (const MtpWeights* mt = m_.mtp()) {
++            // the row before each part, whose next token is known now: its state is the session's h_last_
++            for (const Seg& sg : segs)
++                if (sg.pos > 0 && sg.s->mtp_next_ == sg.pos - 1) {
++                    cudaMemcpyAsync(ds_.w.hn, sg.s->h_last_, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
++                    if (!sg.s->mtp_history(w_, sg.pos - 1, 1, &tok[(size_t) sg.row0], ds_.w.hn, err)) return fail(err);
++                }
++            for (const Seg& sg : segs)
++                cudaMemcpyAsync(sg.s->h_last_, w.hn + (size_t) (sg.row0 + sg.rows - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice,
++                                stream_);
++            // the parts' rows but their last in one pass (mtp_history's steps); a part's last row stores nothing
++            next.assign(tok.begin() + 1, tok.end());
++            next.push_back(0);
++            prompt_->stage_rows(next.data(), at.data(), rows, stream_);
++            embed_rows(m_.embedding(), w.io, rows, E, w.xr, stream_);
++            mtp_concat(w.xr, w.hn, mt->enorm, mt->hnorm, g_.rms_eps, rows, E, w.proj, stream_);
++            mx8(w, mt->eh, w.proj, rows, w.xf);
++            basalt::kernels::rms_norm_rows(w.xf, mt->attn_norm, rows, E, g_.rms_eps, w.xa, stream_);
++            for (const Seg& sg : segs) segs_.push_back({sg.s, sg.row0, sg.rows - 1, sg.pos, 1});
++            sdsa_keys(w, mt->sdsa, mtp_cache_, w.xa, rows, w.io + w.R, true, false, kMtpState);
++            segs_.clear();
++        }
++        for (const Seg& sg : segs) {
++            Session& s = *sg.s;
++            if (m_.mtp()) s.mtp_next_ = sg.pos + sg.rows - 1;
++            s.win_pos_ = sg.pos + sg.rows;
++            s.win_rows_ = 0;
++            s.head_rows_ = 0;
++            s.hist_.insert(s.hist_.end(), tok.begin() + sg.row0, tok.begin() + sg.row0 + sg.rows);
++        }
++    } catch (const std::exception& e) {
++        return fail(e.what());
++    }
++    if (!check(err)) return fail(err);
++    if (cudaStreamSynchronize(stream_) != cudaSuccess) return fail("the group read failed");
++    for (int i = 0; i < n; ++i) static_cast<Session*>(ss[i])->stale_ = false;
++    return {};
++}
++
+ // ---- [vision] a picture's block of rows (vision.hpp): its [IMG] rows the encoder's, its breaks and end the tokens' own.
+ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+                                     model::ImageGrid& grid) {
+diff --git a/src/program/serve/batch_round.cpp b/src/program/serve/batch_round.cpp
+index 4fff69033..a273be505 100644
+--- a/src/program/serve/batch_round.cpp
++++ b/src/program/serve/batch_round.cpp
+@@ -499,6 +499,11 @@ bool Runtime::batch_round() {
+         }
+     }
+     if (act.empty()) return true;
++    if (any_reading) {
++        bool read = false;
++        if (!group_read(act, read)) return false;
++        if (read) return true;   // the next round decodes what is ready
++    }
+     lone_round = act.size() == 1;
+     const auto all_act_pipe_ok = [&] {
+         return std::all_of(act.begin(), act.end(), [&](int b) { return slot_session(b).split_pipeline_capable(); });
+@@ -792,4 +797,62 @@ bool Runtime::batch_round() {
+     return true;
+ }
+ 
++// The slots' pending prompt parts in one forward of the model (ModelSession::prefill_group), each up to its turn checkpoint:
++// the weights a part reads are read once for all of them. The shortest parts first, as many as a group holds; `read` says
++// whether one ran. A part of a window's rows waits for the batch windows unless a longer one is read anyway.
++bool Runtime::group_read(const std::vector<int>& act, bool& read) {
++    const int cap = slot_session(act[0]).prompt_group_rows();
++    if (cap <= 0) return true;
++    const auto part = [&](int b) {
++        const BSlot& sl = bs[(size_t) b];
++        return folded_prompt_rows(sl.p, (int64_t) sl.pend.size(), sl.pend_check, cap);
++    };
++    std::vector<int> on;
++    int widest = 0;
++    for (const int b : act)
++        if (!bs[(size_t) b].pend.empty()) on.push_back(b), widest = std::max(widest, part(b));
++    if (widest <= slot_session(act[0]).prompt_fold_read_limit()) return true;
++    std::stable_sort(on.begin(), on.end(), [&](int a, int b) { return part(a) < part(b); });
++    std::vector<SlotWin> wins;
++    std::vector<basalt::model::ModelSession*> ss;
++    std::vector<int> slots;
++    int rows = 0;
++    const Clock::time_point t0 = Clock::now();
++    for (const int b : on) {
++        const int n = part(b);
++        if (rows + n > cap || (int) slots.size() == basalt::kernels::kWindowSegsMax) break;
++        rows += n;
++        SlotWin w;
++        w.group_rows = n;
++        w.round0 = w.tw0 = t0;
++        slot_window_begin(b, w, n);
++        wins.push_back(std::move(w));
++        ss.push_back(&slot_session(b));
++        slots.push_back(b);
++    }
++    if (slots.empty()) return true;
++    std::vector<basalt::model::PrefillRequest> rq(slots.size());
++    for (size_t i = 0; i < slots.size(); ++i) {
++        rq[i].tokens = wins[i].win.data();
++        rq[i].n_tokens = wins[i].T;
++        rq[i].pos = wins[i].d.pos;
++    }
++    if (const basalt::model::Result r = ss[0]->prefill_group(ss.data(), rq.data(), (int) ss.size()); !r.ok()) {
++        std::printf("ERR %s\n", r.message.c_str());
++        return false;
++    }
++    const Clock::time_point t1 = Clock::now();
++    const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
++    gap_work_ms += ms;
++    basalt::log::info("basalt batch", "group read: %d slots, %d rows, %.0f ms", (int) slots.size(), rows, ms);
++    for (size_t i = 0; i < slots.size(); ++i) {
++        wins[i].tw1 = t1;
++        wins[i].win_ms = ms;
++        if (!slot_window_accept(slots[i], wins[i]) || !slot_window_end(slots[i], wins[i])) return false;
++    }
++    for (const int b : act) bs[(size_t) b].gap_armed = false;   // the read is not a judged gap
++    read = true;
++    return true;
++}
++
+ }  // namespace basalt::program::serve
+diff --git a/src/program/serve/request.hpp b/src/program/serve/request.hpp
+index e037fc811..349217044 100644
+--- a/src/program/serve/request.hpp
++++ b/src/program/serve/request.hpp
+@@ -170,6 +170,8 @@ protected:
+     /// A text part this short before the prompt's last token is read as decode windows (both the solo request and a batch
+     /// slot, so their replies are the same): many slots' prompts then share one pass over the weights.
+     static constexpr int64_t kWindowReadMax = 128;
++    /// The most rows of one request left to a group read (ModelSession::prefill_group).
++    static constexpr int64_t kGroupReadMax = 4096;
+     double prompt_ms{};
+     Clock::time_point read_t0{};   ///< the RESUME that starts the read: the net read's clock starts here
+     /// The net prompt read: from that RESUME to the read's end, without the restore's time.
+diff --git a/src/program/serve/session_request_read.cpp b/src/program/serve/session_request_read.cpp
+index 9bc2b5d1c..dc943157e 100644
+--- a/src/program/serve/session_request_read.cpp
++++ b/src/program/serve/session_request_read.cpp
+@@ -241,10 +241,12 @@ Flow SessionRequest::read_to(int64_t to) {
+         at = to;
+         return Flow::proceed;
+     }
+-    const int64_t fold_max = std::min<int64_t>(kWindowReadMax, rt_.session().prompt_fold_read_limit());
++    const int64_t group_max = std::min<int64_t>(kGroupReadMax, rt_.session().prompt_group_rows());
++    const int64_t fold_max = std::max(group_max, std::min<int64_t>(kWindowReadMax, rt_.session().prompt_fold_read_limit()));
+     if (fw > 1 && to > at && n - 1 - at <= fold_max && next_block_ >= blocks_.size() && ppl == nullptr) {
+         // The slot reads the remaining text in batch windows, stopping at its turn checkpoint before the reply header.
+-        if (batch && (to == n - 1 || fold_turn_prefix(at, to, turn_at, rt_.session().prompt_fold_turn_limit(),
++        if (batch && (to == n - 1 || (group_max > 0 && to == turn_at) ||
++                      fold_turn_prefix(at, to, turn_at, rt_.session().prompt_fold_turn_limit(),
+                                                       runtime_.bs.size(), runtime_.admit_hold || rt_.batch_running()))) {
+             batch_first = true;
+             defer_read = at;
+diff --git a/src/program/serve/slot_window.cpp b/src/program/serve/slot_window.cpp
+index df7a39b2b..f4d6f5b6d 100644
+--- a/src/program/serve/slot_window.cpp
++++ b/src/program/serve/slot_window.cpp
+@@ -25,7 +25,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
+     w.reading = !sl.pend.empty();
+     w.headless = w.reading && s.prompt_fold_headless();
+     if (w.reading) {   // forced rows as the solo request reads them (SessionRequest::read_windows): the anchor and the next ones
+-        const int fold_rows = s.prompt_fold_rows() > 0 ? s.prompt_fold_rows() : s.max_window();
++        const int fold_rows = w.group_rows > 0 ? w.group_rows : s.prompt_fold_rows() > 0 ? s.prompt_fold_rows() : s.max_window();
+         w.T = folded_prompt_rows(sl.p, (int64_t) sl.pend.size(), sl.pend_check, fold_rows);
+         w.from_sfx = false;
+         w.from_grammar = false;
+diff --git a/src/program/serve/slot_window.hpp b/src/program/serve/slot_window.hpp
+index f545e012a..d8c78474a 100644
+--- a/src/program/serve/slot_window.hpp
++++ b/src/program/serve/slot_window.hpp
+@@ -35,6 +35,7 @@ struct SlotWin {
+     int sfx_skip_k = 0;      // and the proposals it held
+     bool drafting = false;
+     bool solo = true;
++    int group_rows = 0;      // the rows a group read takes of the slot's pending ones (0: a window's)
+     bool reading = false;    // the rows are prompt tokens the slot reads (BSlot::pend)
+     bool headless = false;   // a reading window that asks for no head: no row of it is picked from
+     bool emitted = false;    // the window's tokens are written (slot_window_emit)
+diff --git a/src/program/serve/state.hpp b/src/program/serve/state.hpp
+index d7fa7efb3..0a350ddd2 100644
+--- a/src/program/serve/state.hpp
++++ b/src/program/serve/state.hpp
+@@ -619,6 +619,7 @@ public:
+     DraftCost dcost{};       ///< a round's draft rows priced from the windows' calibrated cost model
+     std::vector<basalt::kernels::SamplerParams> slot_sampling{};
+     void slot_window_begin(int b, SlotWin& w, int limit);
++    bool group_read(const std::vector<int>& act, bool& read);
+     bool slot_window_finish(int b, SlotWin& w);
+     bool slot_window_accept(int b, SlotWin& w);
+     /// The window's tokens written to the client (a no-op for a slot reading its prompt, or once written): called ahead of the

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 256" width="1160" height="256" role="img" aria-label="RTX Spark Forge" font-family="Segoe UI, Helvetica Neue, Arial, sans-serif">
+<rect x=".5" y=".5" width="1159" height="255" rx="10" fill="#191919" stroke="#303030"/>
+<path d="M48 58h44l-14 22h22l-46 58 12-40H42z" fill="#338ced"/>
+<text x="122" y="92" fill="#efefef" font-size="44" font-weight="700" text-anchor="start">RTX Spark Forge</text>
+<text x="122" y="126" fill="#9c9c9c" font-size="19" font-weight="400" text-anchor="start">Three large models on one Windows laptop.</text>
+<text x="122" y="196" fill="#efefef" font-size="34" font-weight="600" text-anchor="start">8,097</text>
+<text x="122" y="220" fill="#9c9c9c" font-size="14" font-weight="400" text-anchor="start">tokens/s read, Qwen4 35B</text>
+<text x="452" y="196" fill="#efefef" font-size="34" font-weight="600" text-anchor="start">526</text>
+<text x="452" y="220" fill="#9c9c9c" font-size="14" font-weight="400" text-anchor="start">tokens/s editing code, Qwen4 35B</text>
+<text x="782" y="196" fill="#efefef" font-size="34" font-weight="600" text-anchor="start">119</text>
+<text x="782" y="220" fill="#9c9c9c" font-size="14" font-weight="400" text-anchor="start">tokens/s written, Mistral 5 Nano 95B</text>
+</svg>

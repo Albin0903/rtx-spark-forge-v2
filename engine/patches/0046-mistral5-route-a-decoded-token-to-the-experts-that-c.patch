@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:01:12 +0100
+Subject: [PATCH] mistral5: route a decoded token to the experts that carry 90
+ % of its weight
+
+At least 6 of the 10 are kept, all of them in the first two and the last layer, and prompt reads are unchanged.
+BASALT_MISTRAL5_ROUTE_MASS sets the share (0: all of them), BASALT_MISTRAL5_ROUTE_LEAST the fewest kept.
+The idea is from sojufx/Mistral5-NemoChonk-Nano-NVFP4-DGX-Spark. On an RTX Spark N1X one client writes 5.7 % faster
+and six 4.3 %; 278 of 300 questions are right, against 276 with all the experts.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ include/basalt/models/mistral5/kernels.hpp |  3 ++
+ src/models/mistral5/kernels/ops.cu         | 39 ++++++++++++++++++++++
+ src/models/mistral5/session_forward.cpp    |  6 ++++
+ 3 files changed, 48 insertions(+)
+
+diff --git a/include/basalt/models/mistral5/kernels.hpp b/include/basalt/models/mistral5/kernels.hpp
+index 806f06369..316886492 100644
+--- a/include/basalt/models/mistral5/kernels.hpp
++++ b/include/basalt/models/mistral5/kernels.hpp
+@@ -213,6 +213,9 @@ void gdp_scan_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_
+ void gdp_prompt(const float* proj, int64_t ld, const float* w, float* conv_state, int rows, const GdpShape& s, float* ring,
+                 float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, float* state, float* out,
+                 void* stream);
++/// Keep of each row's k routed experts (`weights` [rows][k], any order) the `least` heaviest and as many as reach `mass` of the
++/// row's weight; the others repeat the heaviest one's id with no weight. Changes the model's output.
++void route_prune(int32_t* ids, float* weights, int rows, int k, float mass, int least, void* stream);
+ /// A batch window's segment: its rows (row0 .. row0 + rows of the window) and its session's DeltaProduct buffers (layer 0's;
+ /// GdpOff adds a layer's offset, the same for every session).
+ struct GdpSeg {
+diff --git a/src/models/mistral5/kernels/ops.cu b/src/models/mistral5/kernels/ops.cu
+index 35db536a7..8268fee0e 100644
+--- a/src/models/mistral5/kernels/ops.cu
++++ b/src/models/mistral5/kernels/ops.cu
+@@ -871,6 +871,38 @@ __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* _
+     }
+ }
+ 
++// A lane per choice of a row: the choices past the `least` largest weights and `mass` of the row's weight take the largest's
++// expert with no weight, so the products read one expert fewer; the kept weights are scaled back to the row's sum.
++__global__ void route_prune_kernel(int32_t* __restrict__ ids, float* __restrict__ weights, int k, float mass, int least) {
++    bk::pdl_wait();
++    const int e = threadIdx.x;
++    int32_t* id = ids + (size_t) blockIdx.x * k;
++    float* wt = weights + (size_t) blockIdx.x * k;
++    __shared__ float w[32];
++    __shared__ int32_t top[32];
++    if (e < k) w[e] = wt[e], top[e] = id[e];
++    __syncthreads();
++    if (e >= k) return;
++    float sum = 0.f, kept = 0.f;
++    int best = 0;
++    for (int i = 0; i < k; ++i) {
++        sum += w[i];
++        if (w[i] > w[best]) best = i;
++    }
++    bool mine = true;
++    for (int i = 0; i < k; ++i) {
++        float ahead = 0.f;
++        int rank = 0;
++        for (int j = 0; j < k; ++j)
++            if (w[j] > w[i] || (w[j] == w[i] && j < i)) ahead += w[j], ++rank;
++        const bool keep = rank < least || ahead < mass * sum;
++        if (keep) kept += w[i];
++        if (i == e) mine = keep;
++    }
++    if (mine) wt[e] = w[e] * (sum / kept);
++    else wt[e] = 0.f, id[e] = top[best];
++}
++
+ unsigned elems_grid(int64_t n) { return (unsigned) std::min<int64_t>((n + 255) / 256, 65535); }
+ 
+ }  // namespace
+@@ -1107,6 +1139,13 @@ void gdp_scan_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_
+     check("gdp_scan_prompt");
+ }
+ 
++void route_prune(int32_t* ids, float* weights, int rows, int k, float mass, int least, void* stream) {
++    if (rows <= 0) return;
++    if (k > 32) throw std::runtime_error("mistral5 route_prune: 32 choices at most");
++    bk::launch_pdl(route_prune_kernel, dim3((unsigned) rows), dim3(32), 0, (cudaStream_t) stream, ids, weights, k, mass, least);
++    check("route_prune");
++}
++
+ void gdp_prompt(const float* proj, int64_t ld, const float* w, float* conv_state, int rows, const GdpShape& s, float* ring,
+                 float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, float* state, float* out,
+                 void* stream) {
+diff --git a/src/models/mistral5/session_forward.cpp b/src/models/mistral5/session_forward.cpp
+index 1bc8284f3..20a8de7f1 100644
+--- a/src/models/mistral5/session_forward.cpp
++++ b/src/models/mistral5/session_forward.cpp
+@@ -16,6 +16,7 @@
+ #include "models/mistral5/prompt.hpp"
+ #include "models/mistral5/residency.hpp"
+ 
++#include <cstdlib>
+ #include <cmath>
+ #include <utility>
+ 
+@@ -385,6 +386,11 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
+         bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, ids, w.rw, stream_);
+         bf16(w, mw.lat_down.w, LT, E, x, rows, w.lat, LT);
+     }
++    // A window's rows take only the experts that carry most of their weight, but for the first two and the last layer (the idea of
++    // sojufx/Mistral5-NemoChonk-Nano-NVFP4-DGX-Spark). BASALT_MISTRAL5_ROUTE_MASS=0 routes every token to all of its experts.
++    static const float mass = [] { const char* v = std::getenv("BASALT_MISTRAL5_ROUTE_MASS"); return v ? (float) std::atof(v) : 0.9f; }();
++    static const int least = [] { const char* v = std::getenv("BASALT_MISTRAL5_ROUTE_LEAST"); return v ? std::atoi(v) : 6; }();
++    if (mass > 0.f && !w.prompt_rows(rows) && mw.layer > 1 && mw.layer + 1 < g_.n_moe) route_prune(ids, w.rw, rows, k, mass, least, stream_);
+     if (ring) ex.peer_send(mw.layer, rows, w.lat, ids, stream_);   // the second card starts before the card's own experts
+     if (off) ex.ring(mw.layer, rows, w.lat, stream_);
+     else if (ex.off_card()) {   // the cards' alone: a second card's pairs through the doorbell, the RAM tier's left out
+-- 
+2.56.0.windows.4
+

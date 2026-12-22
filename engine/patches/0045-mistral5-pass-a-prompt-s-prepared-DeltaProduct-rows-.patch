@@ -1,0 +1,304 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:47:15 +0100
+Subject: [PATCH] mistral5: pass a prompt's prepared DeltaProduct rows through
+ a cached ring
+
+The convolution, the norms and the inner products run in one launch, 128 rows at a
+time, into a buffer that stays in the L2 for the recurrence. The same bits.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ include/basalt/models/mistral5/kernels.hpp    |   9 ++
+ .../mistral5/kernels/conv_prompt_parity.hpp   |   8 ++
+ src/models/mistral5/kernels/ops.cu            | 132 +++++++++++++++++-
+ src/models/mistral5/session.cpp               |   2 +
+ src/models/mistral5/session_forward.cpp       |  27 ++--
+ src/models/mistral5/session_internal.hpp      |   1 +
+ 6 files changed, 168 insertions(+), 11 deletions(-)
+
+diff --git a/include/basalt/models/mistral5/kernels.hpp b/include/basalt/models/mistral5/kernels.hpp
+index 67bd8fed5..806f06369 100644
+--- a/include/basalt/models/mistral5/kernels.hpp
++++ b/include/basalt/models/mistral5/kernels.hpp
+@@ -152,6 +152,9 @@ void moe_plan_q8(const int32_t* ids, int rows, const unsigned long long* tab, co
+ /// The shapes of one DeltaProduct layer.
+ struct GdpShape {
+     static constexpr int kConvRows = 32;   ///< rows sharing one initial set of convolution inputs
++    static constexpr int kRingRows = 128;  ///< rows a pass of gdp_prompt, their prepared values within the L2
++    bool ringed() const { return conv == 4 && n == 3; }   ///< the released shape, which gdp_prompt takes
++    int64_t ring_floats() const { return (int64_t) (kRingRows + conv - 1) * conv_cols(); }   ///< the rows, then a slice's first taps
+     int tiles(int rows) const { return (rows + kConvRows - 1) / kConvRows; }
+     int64_t history_floats(int rows) const { return (int64_t) tiles(rows) * (conv - 1) * conv_cols(); }
+     int heads = 24, n = 3;    ///< heads, Householder steps a token
+@@ -204,6 +207,12 @@ void gdp_gram(const float* conv, int64_t ld, float* ab, int64_t ld_ab, int rows,
+ /// than one a step (the sums associate differently from gdp_scan's).
+ void gdp_scan_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
+                      const GdpShape& s, float* out, void* stream);
++/// gdp_conv_prompt, gdp_gram and gdp_scan_prompt of a slice, the same bits. The prepared rows pass from the convolution to the
++/// recurrence through `ring` (ring_floats()), kRingRows at a time, so they stay in the L2 and `proj` is only read. For a
++/// shape that is ringed().
++void gdp_prompt(const float* proj, int64_t ld, const float* w, float* conv_state, int rows, const GdpShape& s, float* ring,
++                float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, float* state, float* out,
++                void* stream);
+ /// A batch window's segment: its rows (row0 .. row0 + rows of the window) and its session's DeltaProduct buffers (layer 0's;
+ /// GdpOff adds a layer's offset, the same for every session).
+ struct GdpSeg {
+diff --git a/src/models/mistral5/kernels/conv_prompt_parity.hpp b/src/models/mistral5/kernels/conv_prompt_parity.hpp
+index 3048ba45b..710023911 100644
+--- a/src/models/mistral5/kernels/conv_prompt_parity.hpp
++++ b/src/models/mistral5/kernels/conv_prompt_parity.hpp
+@@ -56,6 +56,14 @@ inline bool test_conv_prompt() {
+         ok &= std::memcmp(chunked.data(), y.data(), y.size() * sizeof(float)) == 0 && host(past, h.size()) == tail;
+         gdp_gram(split, p, records, a, r, s, nullptr);
+         ok &= host(records, ab.size()) == host(at, ab.size());
++        if (s.ringed()) {
++            float *raw = dev(x), *rpast = dev(h), *rrec = dev(ab), *ring = zeros<float>(s.ring_floats());
++            float *rs = zeros<float>(sn), *ry = zeros<float>(rn);
++            gdp_prompt(raw, p, w, rpast, r, s, ring, rrec, a, al, dt, rs, ry, nullptr);
++            ok &= host(raw, x.size()) == x && host(rpast, h.size()) == tail && host(rrec, ab.size()) == host(at, ab.size());
++            ok &= host(rs, sn) == host(st, sn) && host(ry, rn) == host(yt, rn);
++            cudaFree(raw), cudaFree(rpast), cudaFree(rrec), cudaFree(ring), cudaFree(rs), cudaFree(ry);
++        }
+         cudaFree(split), cudaFree(past), cudaFree(records);
+         if (taps == 4) {
+             std::vector<double> expected(cv.size());
+diff --git a/src/models/mistral5/kernels/ops.cu b/src/models/mistral5/kernels/ops.cu
+index f02c0424d..35db536a7 100644
+--- a/src/models/mistral5/kernels/ops.cu
++++ b/src/models/mistral5/kernels/ops.cu
+@@ -574,6 +574,114 @@ __global__ void __launch_bounds__(256) gdp_gram_kernel(const float* __restrict__
+     }
+ }
+ 
++// gdp_conv_prep_rows and gdp_gram of a prompt slice's rows in one launch, the same bits, into `out` (rows `cols` apart), which
++// leaves the inputs as they are: a tile's first taps are the rows before it, `history` for the slice's first tile (null: the
++// rows before `proj` are the slice's own). A block takes one head's q and k vectors, a
++// warp each (four columns a lane), or as many value vectors; the head's block also prepares its decay and betas. The rows are
++// read kConvAhead at a time so that their loads overlap, and a head's prepared vectors stay in shared memory for the inner
++// products, a warp a row, rather than being read back from the projection.
++constexpr int kConvAhead = 4;
++template <int TAPS, int N>
++__global__ void __launch_bounds__((1 + N) * 32) gdp_conv_gram_rows_kernel(const float* __restrict__ proj, int64_t ld,
++                                                                          const float* __restrict__ w,
++                                                                          const float* __restrict__ history, int cols,
++                                                                          float* __restrict__ out,
++                                                                          float* __restrict__ ab, int64_t ld_ab,
++                                                                          const float* __restrict__ a_log,
++                                                                          const float* __restrict__ dt_bias, int heads, int rows) {
++    constexpr int G = N * (N - 1) / 2 + N, MV = constexpr_pow2(G);
++    __shared__ float prep[kConvAhead][1 + N][kGdpK];
++    bk::pdl_wait();
++    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, h = blockIdx.x;
++    const bool head = h < heads;
++    const int vec = !head ? heads * (1 + N) + (h - heads) * (1 + N) + warp : warp == 0 ? h : heads + h * N + warp - 1;
++    if (vec >= cols / kGdpK) return;   // only a value block's spare warps: a head's block has them all
++    const int r0 = blockIdx.y * GdpShape::kConvRows, r1 = min(r0 + GdpShape::kConvRows, rows);
++    float wt[4][TAPS], xs[4][TAPS - 1 + kConvAhead];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const int c = vec * kGdpK + lane + 32 * i;
++#pragma unroll
++        for (int j = 0; j < TAPS; ++j) wt[i][j] = w[(size_t) c * TAPS + j];
++#pragma unroll
++        for (int j = 0; j < TAPS - 1; ++j)
++            xs[i][j] = history && r0 == 0 ? history[(size_t) j * cols + c] : proj[(int64_t) (r0 - (TAPS - 1) + j) * ld + c];
++    }
++    for (int r = r0; r < r1; r += kConvAhead) {
++#pragma unroll
++        for (int u = 0; u < kConvAhead; ++u)
++            if (r + u < r1)
++#pragma unroll
++                for (int i = 0; i < 4; ++i) xs[i][TAPS - 1 + u] = proj[(size_t) (r + u) * ld + vec * kGdpK + lane + 32 * i];
++#pragma unroll
++        for (int u = 0; u < kConvAhead; ++u) {
++            if (r + u >= r1) break;
++            float y[4], ss = 0.f;
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                float acc = 0.f;
++#pragma unroll
++                for (int j = 0; j < TAPS; ++j) acc += wt[i][j] * xs[i][u + j];
++                y[i] = acc / (1.0f + expf(-acc));
++                ss += y[i] * y[i];
++            }
++            if (head) {
++                const float inv = 1.0f / sqrtf(warp_sum(ss) + 1e-6f);
++#pragma unroll
++                for (int i = 0; i < 4; ++i) {
++                    y[i] = y[i] * inv;
++                    prep[u][warp][lane + 32 * i] = y[i];
++                }
++            }
++#pragma unroll
++            for (int i = 0; i < 4; ++i) out[(size_t) (r + u) * cols + vec * kGdpK + lane + 32 * i] = y[i];
++        }
++#pragma unroll
++        for (int i = 0; i < 4; ++i)
++#pragma unroll
++            for (int j = 0; j < TAPS - 1; ++j) xs[i][j] = xs[i][j + kConvAhead];
++        if (!head) continue;
++        __syncthreads();
++        for (int u = warp; u < kConvAhead && r + u < r1; u += 1 + N) {
++            float q[4], k[N][4], x[MV];
++#pragma unroll
++            for (int i = 0; i < 4; ++i) q[i] = prep[u][0][lane + 32 * i];
++#pragma unroll
++            for (int j = 0; j < N; ++j)
++#pragma unroll
++                for (int i = 0; i < 4; ++i) k[j][i] = prep[u][1 + j][lane + 32 * i];
++#pragma unroll
++            for (int g = 0; g < MV; ++g) x[g] = 0.f;
++            int g = 0;
++#pragma unroll
++            for (int a = 0; a < N; ++a)
++#pragma unroll
++                for (int b = a + 1; b < N; ++b, ++g)
++#pragma unroll
++                    for (int i = 0; i < 4; ++i) x[g] += k[a][i] * k[b][i];
++#pragma unroll
++            for (int j = 0; j < N; ++j, ++g)
++#pragma unroll
++                for (int i = 0; i < 4; ++i) x[g] += k[j][i] * q[i];
++            warp_sum_multi<MV>(x, lane);
++            if (lane < 16) {
++                float* abr = ab + (size_t) (r + u) * ld_ab;
++                float v = 0.f;   // decay, betas, inner products, zero
++                if (lane <= N) {
++                    float& raw = abr[lane == 0 ? h : heads + h * N + lane - 1];
++                    const float in = raw;
++                    v = lane == 0 ? expf(-expf(a_log[h]) * softplusf(in + dt_bias[h])) : 1.0f / (1.0f + expf(-in));
++                    raw = v;
++                }
++#pragma unroll
++                for (int t = 0; t < G; ++t) v = lane == t + 1 + N ? x[t] : v;
++                abr[heads * (1 + N) + h * 16 + lane] = v;
++            }
++        }
++        __syncthreads();
++    }
++}
++
+ // gdp_scan_kernel's recurrence for a prompt slice: a row's dots of the state with k_0..k_{n-1} and q are taken together
+ // before the row's steps (the state before the steps, decayed after the sum), the steps' coupling is the inner products
+ // of gdp_gram: step j sees k_j . s + sum_{i<j} d_i (k_i . k_j), and the output is q . s + sum_j d_j (k_j . q).
+@@ -684,12 +792,14 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
+ #pragma unroll
+         for (int j = 0; j < N; ++j) values[j] = row[VOFF + j * kScanBlkRows + vl];
+         float x[N + 1];
++        float4 keys[N][4];   // kept for the update: shared memory's bandwidth is what limits the scan
+ #pragma unroll
+         for (int j = 0; j <= N; ++j) {
+             float acc = 0.f;
+ #pragma unroll
+             for (int c = 0; c < 4; ++c) {
+                 const float4 k = *reinterpret_cast<const float4*>(row + kGdpK * (j == N ? 0 : 1 + j) + (c * 8 + part) * 4);
++                if (j < N) keys[j][c] = k;
+                 acc += s[4 * c] * k.x + s[4 * c + 1] * k.y + s[4 * c + 2] * k.z + s[4 * c + 3] * k.w;
+             }
+             x[j] = acc;
+@@ -716,7 +826,7 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
+             float a[4] = {s[4 * c] * decay, s[4 * c + 1] * decay, s[4 * c + 2] * decay, s[4 * c + 3] * decay};
+ #pragma unroll
+             for (int j = 0; j < N; ++j) {
+-                const float4 k = *reinterpret_cast<const float4*>(row + kGdpK * (1 + j) + (c * 8 + part) * 4);
++                const float4 k = keys[j][c];
+                 a[0] += d[j] * k.x, a[1] += d[j] * k.y, a[2] += d[j] * k.z, a[3] += d[j] * k.w;
+             }
+             s[4 * c] = a[0], s[4 * c + 1] = a[1], s[4 * c + 2] = a[2], s[4 * c + 3] = a[3];
+@@ -997,6 +1107,26 @@ void gdp_scan_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_
+     check("gdp_scan_prompt");
+ }
+ 
++void gdp_prompt(const float* proj, int64_t ld, const float* w, float* conv_state, int rows, const GdpShape& s, float* ring,
++                float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, float* state, float* out,
++                void* stream) {
++    const int cols = s.conv_cols(), n = s.conv - 1;
++    if (!s.ringed() || rows < n || ld < cols) throw std::runtime_error("mistral5 gdp_prompt: shape, rows or stride");
++    const auto st = (cudaStream_t) stream;
++    float* history = ring + (size_t) GdpShape::kRingRows * cols;
++    bk::launch_pdl(gdp_history_kernel, dim3((unsigned) ((cols * n + 255) / 256), 1), dim3(256), 0, st, proj, ld, conv_state,
++                   history, cols, n, rows);
++    const int blocks = s.heads + (cols / kGdpK - s.heads * (1 + s.n) + s.n) / (1 + s.n);
++    for (int r = 0; r < rows; r += GdpShape::kRingRows) {
++        const int m = std::min(GdpShape::kRingRows, rows - r);
++        float* rec = ab + (size_t) r * ld_ab;
++        bk::launch_pdl(gdp_conv_gram_rows_kernel<4, 3>, dim3((unsigned) blocks, (unsigned) s.tiles(m)), dim3((1 + s.n) * 32), 0, st,
++                       proj + (size_t) r * ld, ld, w, r ? nullptr : history, cols, ring, rec, ld_ab, a_log, dt_bias, s.heads, m);
++        gdp_scan_prompt(ring, cols, rec, ld_ab, state, state, m, s, out + (size_t) r * s.out_cols(), stream);
++    }
++    check("gdp_prompt");
++}
++
+ void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
+                    float* y, void* codes, GdpCodes format, void* stream) {
+     if (rows <= 0) return;
+diff --git a/src/models/mistral5/session.cpp b/src/models/mistral5/session.cpp
+index e4f60bab2..46ee57e0f 100644
+--- a/src/models/mistral5/session.cpp
++++ b/src/models/mistral5/session.cpp
+@@ -87,6 +87,8 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
+     // The MXFP8 input in the second half is dead by the time the decay product writes its records.
+     w.ab = overlay && w.xa ? w.xa + (hidden - records) : temp(records, w.upd);
+     w.go = temp(out, w.xa);
++    // The ring lies between the scan output and the records, over the BF16 and MXFP8 inputs both products have read.
++    if (chunk && g.gdp.ringed()) w.ring = overlay && w.xa && out + g.gdp.ring_floats() + records <= hidden ? w.xa + out : f(g.gdp.ring_floats());
+     w.xln = share ? w.xr : f(hidden);
+     w.iq = chunk ? w.go : f(idx), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
+     w.qf = chunk ? (pack && w.xa ? w.xa + out : temp(out, w.xr)) : f(idx);
+diff --git a/src/models/mistral5/session_forward.cpp b/src/models/mistral5/session_forward.cpp
+index 721fc04ac..1bc8284f3 100644
+--- a/src/models/mistral5/session_forward.cpp
++++ b/src/models/mistral5/session_forward.cpp
+@@ -188,19 +188,26 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
+             gdp_scan(conv, ab, abw, st, rows == 1 ? st : gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);   // one row: in place
+         }
+     } else {
+-        // A group read's rows are several sessions': each segment on its own session's history and state. Every segment's
+-        // convolution ends before the first scan writes, as w.conv and w.go may share memory.
++        // A group read's rows are several sessions': each segment on its own session's history and state.
+         const Seg one{this, 0, rows, 0, 0};
+         const Seg* sg = batch ? segs_.data() : &one;
+         const int nseg = batch ? (int) segs_.size() : 1;
+-        for (int i = 0; i < nseg; ++i)
+-            gdp_conv_prompt(w.proj + sg[i].row0 * P, P, b.gdp.conv, batch ? sg[i].s->gconv_ + (size_t) b.state * (s.conv - 1) * cc : cst,
+-                            sg[i].rows, s, w.conv, ab + sg[i].row0 * lab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
+-        gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
+-        for (int i = 0; i < nseg; ++i) {
+-            float* own = batch ? sg[i].s->gs_ + (size_t) b.state * sf : st;
+-            gdp_scan_prompt(w.proj + sg[i].row0 * P, P, ab + sg[i].row0 * lab, lab, own, own, sg[i].rows, s,
+-                            w.go + (size_t) sg[i].row0 * s.out_cols(), stream_);
++        const auto past = [&](const Seg& g) { return g.s->gconv_ + (size_t) b.state * (s.conv - 1) * cc; };
++        const auto kept = [&](const Seg& g) { return g.s->gs_ + (size_t) b.state * sf; };
++        const auto out = [&](const Seg& g) { return w.go + (size_t) g.row0 * s.out_cols(); };
++        if (w.ring) {
++            for (int i = 0; i < nseg; ++i)
++                gdp_prompt(w.proj + sg[i].row0 * P, P, b.gdp.conv, past(sg[i]), sg[i].rows, s, w.ring, ab + sg[i].row0 * lab, lab,
++                           b.gdp.a_log, b.gdp.dt_bias, kept(sg[i]), out(sg[i]), stream_);
++        } else {
++            // Every segment's convolution ends before the first scan writes, as w.conv and w.go may share memory.
++            for (int i = 0; i < nseg; ++i)
++                gdp_conv_prompt(w.proj + sg[i].row0 * P, P, b.gdp.conv, past(sg[i]), sg[i].rows, s, w.conv, ab + sg[i].row0 * lab,
++                                lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
++            gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
++            for (int i = 0; i < nseg; ++i)
++                gdp_scan_prompt(w.proj + sg[i].row0 * P, P, ab + sg[i].row0 * lab, lab, kept(sg[i]), kept(sg[i]), sg[i].rows, s,
++                                out(sg[i]), stream_);
+         }
+     }
+     const bool chunk = w.prompt_rows(rows);
+diff --git a/src/models/mistral5/session_internal.hpp b/src/models/mistral5/session_internal.hpp
+index 086fa670a..ea48f8bd7 100644
+--- a/src/models/mistral5/session_internal.hpp
++++ b/src/models/mistral5/session_internal.hpp
+@@ -47,6 +47,7 @@ struct Work {
+     float *upd = nullptr, *routed = nullptr, *hn = nullptr;     // [R][E]
+     float *proj = nullptr;                                      // [R][max(gdp_in, attn_qkv) rows]
+     float *conv = nullptr, *ab = nullptr;                       // a prompt slice's convolution and decay rows
++    float* ring = nullptr;                                      // its prepared rows on their way to the recurrence
+     float* go = nullptr;                                        // [R][gdp out]
+     float *xln = nullptr, *iq = nullptr, *kw = nullptr, *qf = nullptr, *qw = nullptr;
+     float *att = nullptr, *ffh = nullptr;
+-- 
+2.56.0.windows.4
+

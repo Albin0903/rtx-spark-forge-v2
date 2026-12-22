@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:00:06 +0100
+Subject: [PATCH 35/44] serve, mistral5: group reads only after a prompt's
+ first part, each slot's drafter history on its own scratch
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/models/mistral5/session_prompt.cpp     | 8 +++++---
+ src/program/serve/batch_round.cpp          | 1 +
+ src/program/serve/session_request_read.cpp | 3 ++-
+ 3 files changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/src/models/mistral5/session_prompt.cpp b/src/models/mistral5/session_prompt.cpp
+index 69012bc31..3bbf09d75 100644
+--- a/src/models/mistral5/session_prompt.cpp
++++ b/src/models/mistral5/session_prompt.cpp
+@@ -251,8 +251,9 @@ model::Result Session::prefill_group(model::ModelSession* const* ss, const model
+             // the row before each part, whose next token is known now: its state is the session's h_last_
+             for (const Seg& sg : segs)
+                 if (sg.pos > 0 && sg.s->mtp_next_ == sg.pos - 1) {
+-                    cudaMemcpyAsync(ds_.w.hn, sg.s->h_last_, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
+-                    if (!sg.s->mtp_history(w_, sg.pos - 1, 1, &tok[(size_t) sg.row0], ds_.w.hn, err)) return fail(err);
++                    Session& t = *sg.s;   // on its own window scratch: mtp_history tells a chunk from a window by it
++                    cudaMemcpyAsync(t.ds_.w.hn, t.h_last_, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
++                    if (!t.mtp_history(t.w_, sg.pos - 1, 1, &tok[(size_t) sg.row0], t.ds_.w.hn, err)) return fail(err);
+                 }
+             for (const Seg& sg : segs)
+                 cudaMemcpyAsync(sg.s->h_last_, w.hn + (size_t) (sg.row0 + sg.rows - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice,
+@@ -281,7 +282,8 @@ model::Result Session::prefill_group(model::ModelSession* const* ss, const model
+         return fail(e.what());
+     }
+     if (!check(err)) return fail(err);
+-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return fail("the group read failed");
++    if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
++        return fail(std::string("the group read failed: ") + cudaGetErrorString(e));
+     for (int i = 0; i < n; ++i) static_cast<Session*>(ss[i])->stale_ = false;
+     return {};
+ }
+diff --git a/src/program/serve/batch_round.cpp b/src/program/serve/batch_round.cpp
+index a273be505..529bcf0b5 100644
+--- a/src/program/serve/batch_round.cpp
++++ b/src/program/serve/batch_round.cpp
+@@ -838,6 +838,7 @@ bool Runtime::group_read(const std::vector<int>& act, bool& read) {
+         rq[i].pos = wins[i].d.pos;
+     }
+     if (const basalt::model::Result r = ss[0]->prefill_group(ss.data(), rq.data(), (int) ss.size()); !r.ok()) {
++        basalt::log::error("basalt batch", "group read: %s", r.message.c_str());
+         std::printf("ERR %s\n", r.message.c_str());
+         return false;
+     }
+diff --git a/src/program/serve/session_request_read.cpp b/src/program/serve/session_request_read.cpp
+index dc943157e..50d80b14e 100644
+--- a/src/program/serve/session_request_read.cpp
++++ b/src/program/serve/session_request_read.cpp
+@@ -241,7 +241,8 @@ Flow SessionRequest::read_to(int64_t to) {
+         at = to;
+         return Flow::proceed;
+     }
+-    const int64_t group_max = std::min<int64_t>(kGroupReadMax, rt_.session().prompt_group_rows());
++    // (a prompt's first part is read at once: the requests admitted next may start with the same tokens and take its checkpoint)
++    const int64_t group_max = at > 0 ? std::min<int64_t>(kGroupReadMax, rt_.session().prompt_group_rows()) : 0;
+     const int64_t fold_max = std::max(group_max, std::min<int64_t>(kWindowReadMax, rt_.session().prompt_fold_read_limit()));
+     if (fw > 1 && to > at && n - 1 - at <= fold_max && next_block_ >= blocks_.size() && ppl == nullptr) {
+         // The slot reads the remaining text in batch windows, stopping at its turn checkpoint before the reply header.

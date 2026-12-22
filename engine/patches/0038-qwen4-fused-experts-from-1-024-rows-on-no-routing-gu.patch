@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:28:23 +0100
+Subject: [PATCH 38/44] qwen4: fused experts from 1,024 rows on, no routing
+ guess while every expert is on the card
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/models/qwen4exp/load/engine_run.cpp | 8 ++++++--
+ src/models/qwen4exp/prefill/run.hpp     | 4 +++-
+ 2 files changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/src/models/qwen4exp/load/engine_run.cpp b/src/models/qwen4exp/load/engine_run.cpp
+index 85db1b6da..60f434861 100644
+--- a/src/models/qwen4exp/load/engine_run.cpp
++++ b/src/models/qwen4exp/load/engine_run.cpp
+@@ -1,4 +1,5 @@
+ // The whole start of a Flash-Next engine, in order: its stack frames hold the resources while the server runs.
++#include <cstdlib>
+ #include <cuda_runtime.h>
+ 
+ #include "basalt/models/vram_reserve.hpp"
+@@ -515,8 +516,11 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
+     }
+     // one card: the chunk size from which every expert streams follows the probed link (a second card keeps its own)
+     if (!(o.peer_device >= 1 || split_mode || tensor_mode) && main_link_gbps > 0.0) {
+-        const int64_t sam = stream_all_min_for_gbps(main_link_gbps, basalt::prefill::Prefill::kStreamAllMinDefault,
+-                                                    basalt::prefill::Prefill::kStreamAllMinCap);
++        int64_t sam = stream_all_min_for_gbps(main_link_gbps, basalt::prefill::Prefill::kStreamAllMinDefault,
++                                              basalt::prefill::Prefill::kStreamAllMinCap);
++        // On the N1X the fused experts win from about 1,000 rows on (1,475 rows: 288 ms against 325; 680 rows: 347 against 279).
++        sam = std::min<int64_t>(sam, 1024);
++        if (const char* v = std::getenv("BASALT_STREAM_ALL_MIN")) sam = std::max<int64_t>(64, std::atoll(v));
+         basalt::prefill::Prefill::set_stream_all_min(sam);
+         if (sam != basalt::prefill::Prefill::kStreamAllMinDefault)
+             basalt::log::info("basalt generate", "prompt chunks stream every expert from %lld tokens on (%.1f GB/s link)",
+diff --git a/src/models/qwen4exp/prefill/run.hpp b/src/models/qwen4exp/prefill/run.hpp
+index 54d84c119..e663e67b4 100644
+--- a/src/models/qwen4exp/prefill/run.hpp
++++ b/src/models/qwen4exp/prefill/run.hpp
+@@ -185,8 +185,10 @@ struct Prefill::Run::Chunk {
+     } issuer_join{&a_stop, &issuer};
+     const bool threaded_issue = stream_all && m.tp_sync == nullptr;
+     bool peer_async = false;
++    // (nothing to copy ahead, and no routing to guess for it, while every expert is on the card)
+     const int ahead_n = !stream_all && m.tp_sync == nullptr && m.host_res != nullptr && m.cache != nullptr && m.src != nullptr &&
+-                                m.guess_cap >= T * K
++                                m.guess_cap >= T * K &&
++                                std::any_of(m.host_res, m.host_res + g.n_layers * g.n_expert, [](int32_t r) { return r < 0; })
+                             ? (m.ring - STAGE) / 2 : 0;
+     int64_t guess_for = -1;   // the layer whose routing this layer's half guessed
+     bool normed = false;   // the previous half's write already normed R for this half (grs, xn16)

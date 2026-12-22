@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:33:50 +0100
+Subject: [PATCH 44/44] serve, mistral5: a batch round gives a slot deep in a
+ copy its copy's rows
+
+The planners priced neural drafts only: a Mistral 5 segment stopped at 4 rows, a Muse one at 5 from four slots on. The cost
+model now weighs a copy at the rate such copies were kept, and the other planners hand it the rows no draft took.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/models/mistral5/model.cpp            |  2 +-
+ src/models/mistral5/session_internal.hpp |  2 +-
+ src/program/serve/batch_round.cpp        | 34 +++++++++++++++++++++---
+ tests/spec/draft_policy_test.cpp         |  6 ++++-
+ 4 files changed, 38 insertions(+), 6 deletions(-)
+
+diff --git a/src/models/mistral5/model.cpp b/src/models/mistral5/model.cpp
+index fde4a71a6..3634d80cf 100644
+--- a/src/models/mistral5/model.cpp
++++ b/src/models/mistral5/model.cpp
+@@ -78,7 +78,7 @@ bool mx8_type_runnable(int type, int64_t rows) {
+ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req) {
+     Sizing z;
+     z.slots = std::max(1, req.sessions);
+-    z.batch_rows = z.slots > 1 ? std::max(kRows, model::batch_window_rows(z.slots, drafts + 1, kBatchCap)) : 0;
++    z.batch_rows = z.slots > 1 ? std::max(kRows, model::batch_window_rows(z.slots, drafts == kMaxDrafts ? kRows / 2 : drafts + 1, kBatchCap)   /* room for copies */) : 0;
+     if (drafts == kMaxDrafts && req.gpus.mode == program::GpuMode::One) z.verify_rows = kSoloRows;
+     z.cells = cell_bytes(g, kv, mtp) * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
+     // Admission and the pool still count the whole context. A single card's automatic copies can use
+diff --git a/src/models/mistral5/session_internal.hpp b/src/models/mistral5/session_internal.hpp
+index 36a5d0361..086fa670a 100644
+--- a/src/models/mistral5/session_internal.hpp
++++ b/src/models/mistral5/session_internal.hpp
+@@ -164,7 +164,7 @@ public:
+     int max_lookup_window() const override {
+         return m_.drafts() == kMaxDrafts ? w_.R : max_window();
+     }
+-    int batch_lookup_window() const override { return max_window(); }
++    int batch_lookup_window() const override { return m_.drafts() == kMaxDrafts ? kRows : max_window(); }
+     int window_limit(int64_t pos) const override {
+         // Use only already mapped KV pages for extra lookup rows. Crossing a page belongs to the normal reservation.
+         return max_lookup_window() > max_window() && pk_.growth(pos + w_.R) != 0 ? max_window() : 0;
+diff --git a/src/program/serve/batch_round.cpp b/src/program/serve/batch_round.cpp
+index 447d65cee..8605b2917 100644
+--- a/src/program/serve/batch_round.cpp
++++ b/src/program/serve/batch_round.cpp
+@@ -259,14 +259,29 @@ bool Runtime::batch_round() {
+         if (use_dcost && total_act > 1) {
+             // the draft rows the windows' cost model prices best, taken in order of their chance
+             const basalt::model::ModelSession& sess0 = slot_session(slots_in[0]);
+-            const int most = std::max(1, sess0.max_window());
++            int most = std::max(1, sess0.max_window());
++            const int copy_rows = std::max(most, sess0.batch_lookup_window());
+             std::vector<std::vector<double>> joint(slots_in.size());
+             for (int i = 0; i < n_local; ++i) {
+                 const int b = slots_in[(size_t) i];
+-                const BSlot& sl = bs[(size_t) b];
++                BSlot& sl = bs[(size_t) b];
+                 const int own_lim = slot_session(b).window_limit(sl.p);
++                // a slot deep in a copy asks for its copy's rows, at the rate such copies were kept
++                if (copy_rows > sess0.max_window() && sl.sfx && !(sl.guard && sl.guard->on()) &&
++                    sl.sfx->last_match() >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER) {
++                    const int room = (int) std::min<int64_t>({(int64_t) copy_rows, slot_context(b) - sl.p, sl.max_new - sl.produced,
++                                                              own_lim > 0 ? (int64_t) own_lim : INT64_MAX});
++                    const int k = room > 1 ? sl.sfx->propose(room - 1, sl.sbuf.data()) : 0;
++                    if (k >= sl.n_dr && k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0])) {
++                        double all = 1.0;
++                        const double q = bpolicy->lookup_rate(sl.sfx->last_match());
++                        for (int j = 0; j < k; ++j) joint[(size_t) i].push_back(all *= q);
++                        most = std::max(most, k + 1);
++                        continue;
++                    }
++                }
+                 const int lim = (int) std::min<int64_t>(
+-                    {(int64_t) sl.n_dr, (int64_t) most - 1, std::max<int64_t>(0, slot_context(b) - sl.p - 1),
++                    {(int64_t) sl.n_dr, (int64_t) sess0.max_window() - 1, std::max<int64_t>(0, slot_context(b) - sl.p - 1),
+                      own_lim > 0 ? (int64_t) std::max(0, own_lim - 1) : INT64_MAX});
+                 double all = 1.0;
+                 for (int k = 0; k < lim; ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
+@@ -326,6 +341,19 @@ bool Runtime::batch_round() {
+                 rows[(size_t) i] = wins[(size_t) i].T;
+             }
+         }
++        if (use_dcost || total_act < 2 || n_local != total_act) return;
++        // the pass's rows no draft took go to the slots deep in a copy
++        int left = cap;
++        for (const int r : rows) left -= r;
++        for (int i = 0; i < n_local && left > 0; ++i) {
++            const int b = slots_in[(size_t) i];
++            const BSlot& sl = bs[(size_t) b];
++            const int most = slot_session(b).batch_lookup_window(), had = rows[(size_t) i];
++            if (had >= most || !sl.pend.empty() || !sl.sfx || sl.sfx->last_match() < 2 * basalt::spec::SuffixDrafter::LONG_ORDER) continue;
++            slot_window_begin(b, wins[(size_t) i], std::min(most, had + left));
++            rows[(size_t) i] = wins[(size_t) i].T;
++            left -= rows[(size_t) i] - had;
++        }
+     };
+     const auto make_job = [&](const std::vector<int>& slots_in, std::vector<SlotWin>& wins_in, const std::vector<size_t>& group,
+                               int spec_cap, int per_slot_cap, int n_act, bool confident) {
+diff --git a/tests/spec/draft_policy_test.cpp b/tests/spec/draft_policy_test.cpp
+index caa212e87..e075d1b35 100644
+--- a/tests/spec/draft_policy_test.cpp
++++ b/tests/spec/draft_policy_test.cpp
+@@ -341,8 +341,12 @@ int run_draft_policy_test() {
+         check(mono_full && mono_mixed, "kShape covers 1..kMaxT with finite strictly increasing costs");
+         const float zero[20] = {};
+         check(full.window(zero, 20) == 1, "zero-acceptance drafts do not pick t >= 17");
++        DraftPolicy wide(DraftPolicy::kMaxT, 0.03, true, 0.0);
++        for (int i = 0; i < 40; ++i) wide.observe(true, 32, 31, 40, 80.0);
++        check(wide.choose(4, 63, 40).t == 64, "a sure copy takes the widest window");
++        check(wide.choose(4, 45, 40).t == 32, "between the steps a copy keeps the narrower one");
+         const double cost = full.cost_ms(DraftPolicy::kMaxT);
+-        full.observe(true, 64, 63, 0, 100.0);
++        full.observe(true, 2 * DraftPolicy::kMaxT, 2 * DraftPolicy::kMaxT - 1, 0, 100.0);
+         check(full.cost_ms(DraftPolicy::kMaxT) == cost, "a wider series leaves the calibrated costs alone");
+         full.observe_cost(17, 40.0);
+         bool finite_after = true;

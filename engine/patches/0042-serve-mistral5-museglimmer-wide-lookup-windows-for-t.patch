@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:03:35 +0100
+Subject: [PATCH 42/44] serve, mistral5, museglimmer: wide lookup windows for
+ the lone running slot of a server with several
+
+A start with several slots kept the neural width for copies: 4 rows on Mistral 5, 16 on Muse. The lone running slot now takes the
+wide verify (32, 64); beside others a segment keeps its width (batch_lookup_window). A sampled reply takes it too once its last
+window followed a long match.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ include/basalt/model/adapter.hpp            | 2 ++
+ src/models/mistral5/model.cpp               | 2 +-
+ src/models/mistral5/session_internal.hpp    | 3 ++-
+ src/models/museglimmer/model.hpp            | 4 ++--
+ src/models/museglimmer/session_internal.hpp | 1 +
+ src/program/serve/session_request.cpp       | 3 ++-
+ src/program/serve/slot_window.cpp           | 6 ++++--
+ 7 files changed, 14 insertions(+), 7 deletions(-)
+
+diff --git a/include/basalt/model/adapter.hpp b/include/basalt/model/adapter.hpp
+index 5125a5469..9c77c297b 100644
+--- a/include/basalt/model/adapter.hpp
++++ b/include/basalt/model/adapter.hpp
+@@ -336,6 +336,8 @@ public:
+     virtual int max_window() const { return 1; }
+     /// Rows the session can verify from an exact history match. Neural draft storage still uses max_window().
+     virtual int max_lookup_window() const { return max_window(); }
++    /// The same beside other decoding slots: what one segment of a batch window holds.
++    virtual int batch_lookup_window() const { return max_lookup_window(); }
+     /// A solo slot may take drafts from the request that drew its first token in this session.
+     virtual bool draft_on_admission() const { return false; }
+     /// Whether a fully verified greedy series of this width can save the next neural draft pass.
+diff --git a/src/models/mistral5/model.cpp b/src/models/mistral5/model.cpp
+index d6e6a844a..fde4a71a6 100644
+--- a/src/models/mistral5/model.cpp
++++ b/src/models/mistral5/model.cpp
+@@ -79,7 +79,7 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
+     Sizing z;
+     z.slots = std::max(1, req.sessions);
+     z.batch_rows = z.slots > 1 ? std::max(kRows, model::batch_window_rows(z.slots, drafts + 1, kBatchCap)) : 0;
+-    if (z.slots == 1 && drafts == kMaxDrafts && req.gpus.mode == program::GpuMode::One) z.verify_rows = kSoloRows;
++    if (drafts == kMaxDrafts && req.gpus.mode == program::GpuMode::One) z.verify_rows = kSoloRows;
+     z.cells = cell_bytes(g, kv, mtp) * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
+     // Admission and the pool still count the whole context. A single card's automatic copies can use
+     // the unbacked tail past the default context. Session::ensure returns segments as the cells map.
+diff --git a/src/models/mistral5/session_internal.hpp b/src/models/mistral5/session_internal.hpp
+index 0515dc56e..36a5d0361 100644
+--- a/src/models/mistral5/session_internal.hpp
++++ b/src/models/mistral5/session_internal.hpp
+@@ -162,8 +162,9 @@ public:
+     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
+     int max_verify_window() const override { return w_.R; }
+     int max_lookup_window() const override {
+-        return m_.slots() == 1 && m_.drafts() == kMaxDrafts ? w_.R : max_window();
++        return m_.drafts() == kMaxDrafts ? w_.R : max_window();
+     }
++    int batch_lookup_window() const override { return max_window(); }
+     int window_limit(int64_t pos) const override {
+         // Use only already mapped KV pages for extra lookup rows. Crossing a page belongs to the normal reservation.
+         return max_lookup_window() > max_window() && pk_.growth(pos + w_.R) != 0 ? max_window() : 0;
+diff --git a/src/models/museglimmer/model.hpp b/src/models/museglimmer/model.hpp
+index fe296c1b5..8faaa0251 100644
+--- a/src/models/museglimmer/model.hpp
++++ b/src/models/museglimmer/model.hpp
+@@ -27,11 +27,11 @@ constexpr int64_t kDefaultContext = 8192;
+ /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
+ constexpr int kChunk = 2048;
+ 
+-/// A lone DFlash session can use a full batch of target rows to check a greedy lookup proposal.
++/// A lone running DFlash session can use a full batch of target rows to check a lookup proposal.
+ /// The neural block and the attention scratch keep their own widths.
+ constexpr int kLookupRows = kBatchRows;
+ inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool split) {
+-    return req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows && !pack.has_stq && !split
++    return req.draft && req.spec == kRows && pack.geo.draft.block == kRows && !pack.has_stq && !split
+                ? kLookupRows : kRows;
+ }
+ /// The layers whose residual outputs the DFlash 2 drafter reads (its target_layer_ids), tap j after layer kTapLayers[j].
+diff --git a/src/models/museglimmer/session_internal.hpp b/src/models/museglimmer/session_internal.hpp
+index f5d616413..08b2cfe29 100644
+--- a/src/models/museglimmer/session_internal.hpp
++++ b/src/models/museglimmer/session_internal.hpp
+@@ -158,6 +158,7 @@ public:
+     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
+     int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
+     int max_lookup_window() const override { return max_window() == kRows ? m_.verify_rows() : max_window(); }
++    int batch_lookup_window() const override { return max_window(); }
+     bool draft_on_admission() const override { return alone() && ds_ && !m_.cut().split(); }
+     bool skip_draft_for_series(int rows) const override {
+         return (rows == 2 * kRows || rows == kLookupRows) && rows <= max_lookup_window();
+diff --git a/src/program/serve/session_request.cpp b/src/program/serve/session_request.cpp
+index 43b896577..21b82eb12 100644
+--- a/src/program/serve/session_request.cpp
++++ b/src/program/serve/session_request.cpp
+@@ -52,7 +52,8 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
+     const int64_t room = most_rows();
+     const int neural = (int) std::min<int64_t>(max_window(), room);
+     const int most = basalt::spec::SuffixDrafter::lookup_rows(neural, max_lookup_window(),
+-        std::min<int64_t>(room, max_new - produced_n), req_sp.greedy, ppl != nullptr || (gguard && gguard->on()));
++        std::min<int64_t>(room, max_new - produced_n),
++        req_sp.greedy || rt_.sfx->last_match() >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER, ppl != nullptr || (gguard && gguard->on()));
+     if (most < 2) return;
+     if (most > neural) {
+         const int series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, most, sbuf_.data(), drafts_.data(), n_draft_);
+diff --git a/src/program/serve/slot_window.cpp b/src/program/serve/slot_window.cpp
+index f4d6f5b6d..58314d20d 100644
+--- a/src/program/serve/slot_window.cpp
++++ b/src/program/serve/slot_window.cpp
+@@ -55,8 +55,10 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
+     w.n_neural = 0;
+     w.match = 0;
+     if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
+-        const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, s.max_lookup_window(),
+-            std::min<int64_t>(room, sl.max_new - sl.produced), sp.greedy || sp.temperature <= 0.0f, sl.guard && sl.guard->on());
++        // a sampled reply takes the wider rows once its last window was already far into a copy
++        const bool steady = sp.greedy || sp.temperature <= 0.0f || sl.sfx->last_match() >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER;
++        const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, lone_round ? s.max_lookup_window() : s.batch_lookup_window(),
++            std::min<int64_t>(room, sl.max_new - sl.produced), steady, sl.guard && sl.guard->on());
+         const int series = lookup > most ? series_window(*sl.sfx, (size_t) sl.produced, lookup, sl.sbuf.data(), sl.dr, sl.n_dr) : 0;
+         if (series > 0) {
+             w.T = series + 1;

@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:29:39 +0100
+Subject: [PATCH 17/44] museglimmer: keep kv4_value for the shared key tiles;
+ mistral5: --exp m5_between_rows
+
+---
+ src/models/mistral5/session_internal.hpp  | 5 ++++-
+ src/models/museglimmer/kernels/kv_fp4.cuh | 6 ++++++
+ 2 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/src/models/mistral5/session_internal.hpp b/src/models/mistral5/session_internal.hpp
+index a8a681f29..5659a108c 100644
+--- a/src/models/mistral5/session_internal.hpp
++++ b/src/models/mistral5/session_internal.hpp
+@@ -9,6 +9,7 @@
+ // the next call, whose position says how many rows were kept, moves the kept state on by those rows (settle).
+ #pragma once
+ 
++#include "basalt/core/diag.hpp"
+ #include "basalt/core/graph.hpp"
+ #include "basalt/core/head_draws.hpp"
+ #include "basalt/core/pooled_kv.hpp"
+@@ -196,7 +197,9 @@ public:
+     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+     /// With other slots: a read's chunks on the grid, each read on the serving thread between their rounds (never beside
+     /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
+-    int prefill_window_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
++    int prefill_window_rows() const override { return m_.slots() > 1 ? (int) basalt::core::exp_flag("m5_between_rows", kGridRows) : 0; }
++    /// With no other slot running nobody waits for a chunk to end: the widest one.
++    int prefill_alone_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
+     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
+     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+                                model::ImageGrid& grid) override;
+diff --git a/src/models/museglimmer/kernels/kv_fp4.cuh b/src/models/museglimmer/kernels/kv_fp4.cuh
+index 2d55eae70..0eaa097f3 100644
+--- a/src/models/museglimmer/kernels/kv_fp4.cuh
++++ b/src/models/museglimmer/kernels/kv_fp4.cuh
+@@ -37,6 +37,12 @@ __device__ __forceinline__ uint32_t kv4_code(float v) {
+     return m | ((__float_as_uint(v) >> 31) << 3);
+ }
+ 
++/// An E2M1 code's value: its sign, exponent and mantissa bits land on an fp16's bits 15 and 11..9, which is the value times
++/// 2^-14.
++__device__ __forceinline__ float kv4_value(uint32_t code) {
++    return __half2float(__ushort_as_half((unsigned short) (((code & 8u) << 12) | ((code & 7u) << 9)))) * 16384.0f;
++}
++
+ /// Eight channels from four code bytes (channel 2i in byte i's low nibble) and their group's scale byte, as four fp16 pairs.
+ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_code) {
+     const unsigned short sh = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) scale_code, __NV_E4M3).x;

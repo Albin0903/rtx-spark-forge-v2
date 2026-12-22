@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Keven Crick <317700255+Keven-Crick@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 08:24:58 +0000
+Subject: [PATCH 15/44] qwen4exp: bucket and pre-warm device-planned batch
+ graphs within budget
+
+Bucket device-planned doorbell batch graph row counts up to 64 into {1,2,4,8,16,24,32,40,48,56,64} (keeping CPU expert dispatch on exact rows [0, R)) and pre-warm {8..limit} at startup strictly inside window_graph_bytes and reserve + kGraphHeadroom + next-step headroom.
+
+(cherry picked from commit fcd36ae3916450e97b950f97c3e9339271297f58)
+---
+ .../basalt/models/qwen4exp/decode/verify.hpp  | 21 +++++++++++-
+ src/models/qwen4exp/serve/serve.cpp           | 33 +++++++++++++++++++
+ src/program/serve/batch_plan.hpp              | 12 +++++++
+ tests/program/batch_plan_test.cpp             | 14 ++++++++
+ 4 files changed, 79 insertions(+), 1 deletion(-)
+
+diff --git a/include/basalt/models/qwen4exp/decode/verify.hpp b/include/basalt/models/qwen4exp/decode/verify.hpp
+index bab5dbf0c..98c521335 100644
+--- a/include/basalt/models/qwen4exp/decode/verify.hpp
++++ b/include/basalt/models/qwen4exp/decode/verify.hpp
+@@ -132,6 +132,23 @@ public:
+         const int rounded = ((R + step - 1) / step) * step;
+         return rounded < max_t ? rounded : max_t;
+     }
++    /// Bucketed graph row count for a device-planned doorbell (dm) batch window (R <= dm_rows):
++    /// {1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64}. Caps resident batch graphs at <= 11 instead of 64 while keeping CPU
++    /// expert dispatch strictly on exact rows [0, R).
++    static constexpr int batch_graph_dm_bucket(int R, int limit) {
++        int b = R;
++        if (R <= 2) b = R;
++        else if (R <= 4) b = 4;
++        else if (R <= 8) b = 8;
++        else if (R <= 16) b = 16;
++        else if (R <= 24) b = 24;
++        else if (R <= 32) b = 32;
++        else if (R <= 40) b = 40;
++        else if (R <= 48) b = 48;
++        else if (R <= 56) b = 56;
++        else if (R <= 64) b = 64;
++        return b < limit ? b : limit;
++    }
+     /// Number of distinct bucketed batch graph row counts in [1, max_t].
+     static constexpr int batch_graph_count(int max_t) {
+         if (max_t <= 0) return 0;
+@@ -145,7 +162,9 @@ public:
+     /// Graph row count for an R-row batch window: zero-doorbell windows round up to a bucketed count (padded with masked
+     /// rows) so un-trimmed counts reuse the warmed graphs; doorbell windows stay exact so CPU experts never run on padding.
+     int batch_graph_rows(int R) const {
+-        return ar_on() ? batch_graph_bucket(R, max_t_) : R;
++        if (ar_on()) return batch_graph_bucket(R, max_t_);
++        if (tail_on() && batch_dm_ && R <= dm_rows_) return batch_graph_dm_bucket(R, dm_rows_);
++        return R;
+     }
+     uint64_t batch_graph_charge() const;
+     /// Called before a batch window's graphs are captured (they take device memory): the engine makes `bytes` of room above
+diff --git a/src/models/qwen4exp/serve/serve.cpp b/src/models/qwen4exp/serve/serve.cpp
+index e6ef664bc..bd03c1654 100644
+--- a/src/models/qwen4exp/serve/serve.cpp
++++ b/src/models/qwen4exp/serve/serve.cpp
+@@ -81,6 +81,39 @@ int Engine::init_slots() {
+ // row counts one decoding slot's rounds take are captured at the start too, not by the first rounds after a prompt.
+ void Engine::warm_host_planned_graphs() {
+     if (solo() || turns || ver.zero_doorbell() || !batch_spec || ver.max_t() < 2 || o.window_graph_bytes <= 0) return;
++    if (ver.dm_rows() > 0) {
++        const auto t0 = Clock::now();
++        const int limit = std::min(ver.dm_rows(), ver.max_t());
++        const int64_t keep = ((int64_t) o.vram_reserve_mib << 20) + (int64_t) kGraphHeadroom;
++        int64_t step = 8ll << 20;
++        size_t f0 = 0, fr = 0, fa = 0, total_b = 0;
++        cudaDeviceSynchronize();
++        basalt::core::gpu_mem_info(&f0, &total_b);
++        int n = 0, prev = 0;
++        std::string err;
++        for (int R = 8; R <= limit; ++R) {
++            const int b = basalt::core::Verifier::batch_graph_dm_bucket(R, limit);
++            if (b == prev || b != R) continue;
++            prev = b;
++            basalt::core::gpu_mem_info(&fr, &total_b);
++            const int64_t used = (f0 > fr) ? (int64_t) (f0 - fr) : 0ll;
++            if (!basalt::program::serve::dm_warmup_budget_allows(o.window_graph_bytes, used, step, (int64_t) fr, keep)) break;
++            if (!ver.capture_batch_rows(b, err)) {
++                basalt::log::warn("basalt serve", "dm batch window graphs: %d-row capture skipped (%s)", b, err.c_str());
++                break;
++            }
++            basalt::core::gpu_mem_info(&fa, &total_b);
++            step = std::max<int64_t>(step, (int64_t) fr - (int64_t) fa);
++            ++n;
++        }
++        size_t f1 = 0;
++        basalt::core::gpu_mem_info(&f1, &total_b);
++        if (n > 0)
++            basalt::log::info("basalt serve", "dm batch window graphs: %d bucketed counts up to %d warmed in %.1f s, %.0f MiB",
++                              n, prev, std::chrono::duration<double>(Clock::now() - t0).count(),
++                              f0 > f1 ? (double) (f0 - f1) / 1048576.0 : 0.0);
++        return;
++    }
+     const auto t0 = Clock::now();
+     std::string err;
+     if (!graph_room(kHostPlannedWarmBytes, err)) {
+diff --git a/src/program/serve/batch_plan.hpp b/src/program/serve/batch_plan.hpp
+index 2370a5849..1f3179fc0 100644
+--- a/src/program/serve/batch_plan.hpp
++++ b/src/program/serve/batch_plan.hpp
+@@ -59,6 +59,18 @@ constexpr int kSpecMin = 2, kSpecMax = 4;
+ /// batch slots there are), within `cap`: past it the least likely drafts beyond each slot's first kSpecMin come off first,
+ /// then a row at a time from the slot with most, the later slot on a tie, down to one each. With more slots than rows
+ /// each may take the cap.
++/// True when device-planned batch graph pre-warming may capture another graph:
++/// requires positive window_graph_bytes, cumulative spent + next step <= window_graph_bytes,
++/// and free VRAM >= keep + next step (reserve + kGraphHeadroom + largest step seen so far).
++inline bool dm_warmup_budget_allows(int64_t window_graph_bytes, int64_t used_bytes,
++                                    int64_t step_bytes, int64_t free_bytes, int64_t keep_bytes) {
++    if (window_graph_bytes <= 0) return false;
++    const int64_t need = step_bytes > 0 ? step_bytes : 0;
++    if (used_bytes + need > window_graph_bytes) return false;
++    if (free_bytes < keep_bytes + need) return false;
++    return true;
++}
++
+ inline std::vector<int> batch_confident_shares(const std::vector<std::vector<double>>& joint, int slots, int cap,
+                                                int active_slots = 0) {
+     const size_t n = joint.size();
+diff --git a/tests/program/batch_plan_test.cpp b/tests/program/batch_plan_test.cpp
+index e33e7fa19..2b3ef4910 100644
+--- a/tests/program/batch_plan_test.cpp
++++ b/tests/program/batch_plan_test.cpp
+@@ -475,6 +475,20 @@ int run_batch_plan_test() {
+         const std::vector<std::vector<double>> c4(4, {0.8, 0.7, 0.35, 0.2});
+         check(batch_confident_shares(c4, 16, 64, 4) == Rows(4, 4),
+               "batch_confident_shares: slots=16 at busy=4 lowers theta to 0.25");
++        // Zero-budget, tight-reserve (keep + step), and cumulative-cap checks for DM batch graph pre-warming
++        constexpr int64_t kMiB = 1048576ll;
++        check(!basalt::program::serve::dm_warmup_budget_allows(0, 0, 8 * kMiB, 4096 * kMiB, 400 * kMiB),
++              "dm_warmup_budget_allows: zero window_graph_bytes disables warmup");
++        check(!basalt::program::serve::dm_warmup_budget_allows(-1, 0, 8 * kMiB, 4096 * kMiB, 400 * kMiB),
++              "dm_warmup_budget_allows: negative window_graph_bytes disables warmup");
++        check(!basalt::program::serve::dm_warmup_budget_allows(256 * kMiB, 0, 16 * kMiB, 400 * kMiB, 400 * kMiB),
++              "dm_warmup_budget_allows: tight reserve at keep without step headroom stops capture");
++        check(!basalt::program::serve::dm_warmup_budget_allows(256 * kMiB, 0, 16 * kMiB, 415 * kMiB, 400 * kMiB),
++              "dm_warmup_budget_allows: tight reserve below keep + step stops capture");
++        check(!basalt::program::serve::dm_warmup_budget_allows(256 * kMiB, 248 * kMiB, 16 * kMiB, 4096 * kMiB, 400 * kMiB),
++              "dm_warmup_budget_allows: used + step exceeding window_graph_bytes stops capture");
++        check(basalt::program::serve::dm_warmup_budget_allows(256 * kMiB, 240 * kMiB, 16 * kMiB, 416 * kMiB, 400 * kMiB),
++              "dm_warmup_budget_allows: allows capture at exact budget and keep + step boundary");
+     }
+ 
+     {   // GroupPolicy: the groups a round takes follow what the rounds measured

@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Adrian Ciprian Iancu <ArtyomITA@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:19:10 +0100
+Subject: [PATCH 13/44] serve: order waiting prompts by the tokens left to read
+
+(cherry picked from commit bb7c0982e83ddd02ff2ee8a4531c5bfc5ede9cdd)
+---
+ docs/architecture/continuous.md |  3 ++-
+ serve/engine/process_batch.py   |  8 ++++----
+ serve/engine/process_slots.py   | 10 ++++++++++
+ serve/tests/test_parallel.py    | 17 +++++++++++++++++
+ 4 files changed, 33 insertions(+), 5 deletions(-)
+
+diff --git a/docs/architecture/continuous.md b/docs/architecture/continuous.md
+index e96992d16..b0b9cdac7 100644
+--- a/docs/architecture/continuous.md
++++ b/docs/architecture/continuous.md
+@@ -70,7 +70,8 @@ newest-first preemption with preempted requests resuming before new ones) with t
+   and their memory gives way to a request the pool cannot otherwise hold (preemption), never the reverse.
+ - **Skip-ahead.** A long prompt read can give way at a chunk boundary (`BYIELD`) when its
+   [model and placement use a chunked read](#what-a-model-keeps-behind-the-hooks) and a slot is free for a waiting
+-  request at most half its length. A read may give way twice. Longer requests wait for a read that gave way to finish.
++  request with at most half its length left to read (a turn whose conversation an idle slot holds counts its new tokens
++  only). A read may give way twice. Longer requests wait for a read that gave way to finish.
+   When its request ends before the read goes on (the client left), the part read stays in the slot as an idle
+   conversation, which the KV pool and `--conversation-idle-seconds` can move out like any other.
+ 
+diff --git a/serve/engine/process_batch.py b/serve/engine/process_batch.py
+index 3551b3236..e2abc8916 100644
+--- a/serve/engine/process_batch.py
++++ b/serve/engine/process_batch.py
+@@ -109,7 +109,7 @@ class EngineBatch:
+                     self.last["effective_cap"] = cap_limit
+                 if eff_prompt is not None:
+                     self.last["effective_prompt"] = eff_prompt
+-        ok = yield from self._take_control(cancel, size())
++        ok = yield from self._take_control(cancel, self._to_read(size()))
+         if not ok:
+             return
+         holding, born = True, self.gen                  # born: engine generation holding the control lines
+@@ -127,7 +127,7 @@ class EngineBatch:
+             attach()
+             while True:   # loops when a request alone in a slot returns to solo
+                 if not holding:
+-                    ok = yield from self._take_control(cancel, size())
++                    ok = yield from self._take_control(cancel, self._to_read(size()))
+                     if not ok:
+                         return
+                     holding, born = True, self.gen
+@@ -275,14 +275,14 @@ class EngineBatch:
+                                         return
+                             if refresh:
+                                 if not holding:
+-                                    ok = yield from self._take_control(cancel, size())
++                                    ok = yield from self._take_control(cancel, self._to_read(size()))
+                                     if not ok:
+                                         return
+                                     holding, born = True, self.gen
+                                 attach()
+                                 continue
+                         if not holding:                         # waited for the slot: take the control lines again
+-                            ok = yield from self._take_control(cancel, size())
++                            ok = yield from self._take_control(cancel, self._to_read(size()))
+                             if not ok:
+                                 return
+                             holding, born = True, self.gen
+diff --git a/serve/engine/process_slots.py b/serve/engine/process_slots.py
+index 8f5fa35f4..1178e92bb 100644
+--- a/serve/engine/process_slots.py
++++ b/serve/engine/process_slots.py
+@@ -180,6 +180,16 @@ class EngineSlots:
+     BDONE_WAIT_S = 2.0   # a leaving consumer waits this long for its slot's BDONE (the request's draft counts)
+ 
+     YIELDS_MAX = 2   # times one prompt read may give way to a shorter waiting one
++    CONTINUES_SLACK = 8192   # a turn sent back without its thinking is shorter than what its slot holds, by at most this
++
++    def _to_read(self, size: int) -> int:
++        """About how many tokens a waiting prompt of `size` still has to read: what the idle slot conversation it seems to
++        continue does not cover. An estimate for the order of the line only (PMATCH, the exact answer, needs the control
++        lines this request waits for): a wrong guess changes who goes first, never what a slot reuses."""
++        with self.slot_cv:
++            held = max((h for h, busy in zip(self.slot_held, self.slot_busy)
++                        if not busy and h <= size + self.CONTINUES_SLACK), default=0)
++        return max(1, size - held)
+ 
+     def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
+         """Wait for the control lines, yielding None heartbeats; False when cancelled. `after_epoch`: this read gave
+diff --git a/serve/tests/test_parallel.py b/serve/tests/test_parallel.py
+index e46f0c0a5..181a6c914 100644
+--- a/serve/tests/test_parallel.py
++++ b/serve/tests/test_parallel.py
+@@ -741,6 +741,23 @@ class ParallelService(ParallelCase):
+         self.assertEqual(longs, sorted(longs), log)     # every run of the first (shorter) one, then the second's
+         self.assertFalse(any(self.engine.slot_busy))
+ 
++    def test_a_cached_turn_counts_only_its_new_tokens(self):
++        """A long turn whose conversation an idle slot holds goes before a long read that gave way; a new one does not."""
++        self.start(2)
++        e = self.engine
++        e.slot_held[0] = 119_000
++        self.assertEqual(e._to_read(121_000), 2_000)
++        self.assertEqual(e._to_read(118_000), 1)             # sent back without its thinking: shorter than the slot
++        self.assertEqual(e._to_read(100_000), 100_000)       # too short to continue it
++        self.assertEqual(self.control_order([("read", 200_000, True), ("turn", e._to_read(121_000), False)]),
++                         ["turn", "read"])
++        self.assertEqual(self.control_order([("read", 200_000, True), ("new", 121_000, False)]), ["read", "new"])
++        e.slot_busy[0] = True
++        try:
++            self.assertEqual(e._to_read(121_000), 121_000)   # its slot runs: nothing to continue
++        finally:
++            e.slot_busy[0] = False
++
+     def control_order(self, waiters):
+         """`waiters`: (name, prompt length, gave way); all wait for the control lines -> the order they get them in"""
+         e, order = self.engine, []

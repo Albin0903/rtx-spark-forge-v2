@@ -1,0 +1,32 @@
+name: Benchmark from your laptop
+description: Share what tools/measure.py or tools/agents.py gave on an RTX Spark N1X
+title: "[Bench] <laptop>, <model>"
+body:
+  - type: input
+    id: machine
+    attributes:
+      label: Laptop
+      description: Maker and model, memory, the split between Windows and the GPU, the charger.
+    validations:
+      required: true
+  - type: input
+    id: software
+    attributes:
+      label: Windows build, driver and CUDA
+    validations:
+      required: true
+  - type: input
+    id: build
+    attributes:
+      label: Engine commit
+      description: "git -C <engine folder> rev-parse --short HEAD"
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Command and its output
+      description: Run it twice if you can. Remove your user name from paths.
+      render: text
+    validations:
+      required: true

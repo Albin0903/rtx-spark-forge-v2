@@ -1,0 +1,467 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ParachutePeople <ParachutePeople@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:37:13 +0100
+Subject: [PATCH 01/44] pr#3687: museglimmer: skip prompt-chunk work no later
+ row reads (@ParachutePeople)
+
+---
+ src/models/museglimmer/drafter.hpp            |   8 +
+ src/models/museglimmer/model.hpp              |   6 +
+ src/models/museglimmer/museglimmer.cmake      |   5 +
+ src/models/museglimmer/prompt.cpp             |  12 +-
+ src/models/museglimmer/prompt.hpp             |  10 +-
+ src/models/museglimmer/session_internal.hpp   |   2 +-
+ src/models/museglimmer/session_prompt.cpp     |  18 +-
+ src/models/museglimmer/split_forward.cpp      |  10 +-
+ tests/models/museglimmer/skip_resume_test.cpp | 213 ++++++++++++++++++
+ 9 files changed, 268 insertions(+), 16 deletions(-)
+ create mode 100644 tests/models/museglimmer/skip_resume_test.cpp
+
+diff --git a/src/models/museglimmer/drafter.hpp b/src/models/museglimmer/drafter.hpp
+index e6296b277..0082a4e7b 100644
+--- a/src/models/museglimmer/drafter.hpp
++++ b/src/models/museglimmer/drafter.hpp
+@@ -212,6 +212,14 @@ inline void note_commit(DraftState& ds, int64_t pos, int n) {
+     ds.end = pos + n;
+ }
+ 
++// Whether a block can reach rows pos .. pos + n - 1 of a read that goes on to `stop` before anything drafts: a block
++// reads the window below its anchor, so rows a ring's cells or more below the stop are out of every block's reach, and
++// the rows read after them take their cells.
++inline bool draft_reaches(const DraftState& ds, int64_t pos, int n, int64_t stop) { return pos + n + ds.cells > stop; }
++
++// What the rings hold once rows pos .. pos + n - 1 have passed uncommitted: nothing below the row after them.
++inline void note_skip(DraftState& ds, int64_t pos, int n) { ds.from = ds.end = pos + n; }
++
+ /// The scratch for a forward of R rows, one allocation each through `a` (bytes -> pointer; a counting `a` sizes it).
+ template <class A>
+ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a) {
+diff --git a/src/models/museglimmer/model.hpp b/src/models/museglimmer/model.hpp
+index ccdb80f87..fe296c1b5 100644
+--- a/src/models/museglimmer/model.hpp
++++ b/src/models/museglimmer/model.hpp
+@@ -37,6 +37,12 @@ inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool spl
+ /// The layers whose residual outputs the DFlash 2 drafter reads (its target_layer_ids), tap j after layer kTapLayers[j].
+ constexpr int kTaps = 5;
+ constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};
++/// Whether a tap follows layer `l`.
++constexpr bool tap_after(int l) {
++    for (int j = 0; j < kTaps; ++j)
++        if (kTapLayers[j] == l) return true;
++    return false;
++}
+ 
+ /// An NVFP4 matrix [rows][K] in planes (kernels/nvfp4_planes.hpp) and its device FP32 tensor scale.
+ struct Mat {
+diff --git a/src/models/museglimmer/museglimmer.cmake b/src/models/museglimmer/museglimmer.cmake
+index dfd0098a0..093be2cf3 100644
+--- a/src/models/museglimmer/museglimmer.cmake
++++ b/src/models/museglimmer/museglimmer.cmake
+@@ -44,6 +44,11 @@ if(BUILD_TESTING)
+   target_include_directories(museglimmer_draft_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+   target_link_libraries(museglimmer_draft_test PRIVATE model_museglimmer ${_gpu_runtime_target})
+   basalt_gpu_test(NAME museglimmer_draft COMMAND museglimmer_draft_test)
++  # a read stopped after a chunk that passed the drafter by, resumed to a sooner stop, against a whole read (pack and device)
++  add_executable(museglimmer_skip_resume_test tests/models/museglimmer/skip_resume_test.cpp)
++  target_include_directories(museglimmer_skip_resume_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
++  target_link_libraries(museglimmer_skip_resume_test PRIVATE model_museglimmer ${_gpu_runtime_target})
++  basalt_gpu_test(NAME museglimmer_skip_resume COMMAND museglimmer_skip_resume_test)
+   # the drafter in batch rounds: a batch window's commit and a shared drafting pass against lone twins (pack and device)
+   add_executable(museglimmer_batch_draft_test tests/models/museglimmer/batch_draft_test.cpp)
+   target_include_directories(museglimmer_batch_draft_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+diff --git a/src/models/museglimmer/prompt.cpp b/src/models/museglimmer/prompt.cpp
+index 511968fc3..c13d058bd 100644
+--- a/src/models/museglimmer/prompt.cpp
++++ b/src/models/museglimmer/prompt.cpp
+@@ -198,7 +198,7 @@ void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vect
+ }
+ 
+ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced,
+-                       int l1) {
++                       int l1, bool taps, bool kv_only) {
+     const MuseGlimmerModel& m = *m_;
+     const Geometry& g = m.geo();
+     cudaEventSynchronize(staged_);
+@@ -212,7 +212,7 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
+     const Mat& em = m.embedding();
+     embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
+     const int32_t* pos = io_ + kChunk;
+-    forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced);
++    forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced, taps, kv_only);
+ }
+ 
+ // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
+@@ -235,7 +235,7 @@ void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, in
+ }
+ 
+ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
+-                         cudaStream_t st, bool paced) {
++                         cudaStream_t st, bool paced, bool taps, bool kv_only) {
+     const MuseGlimmerModel& m = *m_;
+     const Geometry& g = m.geo();
+     const int E = g.n_embd;
+@@ -264,6 +264,10 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t*
+         p.q_out = qp_;
+         p.kv.c[0] = caches[(size_t) l];
+         attn_prep(p, rows, st);
++        if (kv_only && l + 1 == g.n_layers && !(taps && tap_after(l))) {   // the layer's rows have no reader
++            if (paced) cudaEventRecord(pace_[(l / kSlice) % 2], st);
++            break;
++        }
+         AttnPrompt a;
+         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
+         a.out = att_;
+@@ -296,7 +300,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t*
+         if (next_stq) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
+         ffn_end(fe, rows, E, st);
+         if (l + 1 < g.n_layers && !next_stq) attn_input(l + 1);
+-        for (int j = 0; j < kTaps; ++j)
++        for (int j = 0; taps && j < kTaps; ++j)
+             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
+         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
+     }
+diff --git a/src/models/museglimmer/prompt.hpp b/src/models/museglimmer/prompt.hpp
+index 26ee2861f..c26f9bc77 100644
+--- a/src/models/museglimmer/prompt.hpp
++++ b/src/models/museglimmer/prompt.hpp
+@@ -36,8 +36,10 @@ public:
+     /// `caches` ([layer]); no head. Queued on `st`; `tokens` are host memory, staged before the call returns. `paced`: decode
+     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
+     /// (model/beside.hpp), at most two slices in flight. `l1` (>= 0): only layers 0 .. l1 - 1 (a split's main card).
++    /// `taps`: the drafter's taps of the chunk are taken (false: a chunk draft_commit will not follow).
++    /// `kv_only`: as forward() takes it.
+     void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false,
+-               int l1 = -1);
++               int l1 = -1, bool taps = true, bool kv_only = false);
+     /// [vision] A picture's rows in place of embedded tokens: `rows` fp32 [n][n_embd] (host memory, staged before the call
+     /// returns; the projector's rows enter the residual stream as they are) at positions pos0.., at most kChunk and not past
+     /// the next multiple of kChunk, through every layer as chunk() runs them (`l1` >= 0: layers 0 .. l1 - 1).
+@@ -61,8 +63,12 @@ public:
+     /// Layers l0 .. l1 - 1 of a chunk of `rows` rows at positions `pos` (device, pos0..). l0 == 0: from the embedded rows
+     /// in x_rows(); l0 > 0: the caller has written x_rows() (the residual) and a4_rows(), gs_rows() (layer l0's attention
+     /// input). After it, x_rows() holds the residual and, l1 < n_layers, a4_rows(), gs_rows() layer l1's attention input.
++    /// `taps`: the tap layers among them hand their rows to drafter_tap.
++    /// `kv_only`: nothing reads the rows the model's last layer gives (a chunk with rows to follow before the read's
++    /// stop: no head runs on it, and the rows after it read its keys and values alone). That layer, when it is among
++    /// these and no tap taken here follows it, ends at its keys and values, and x_rows() is then not the residual.
+     void forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
+-                 bool paced);
++                 bool paced, bool taps = true, bool kv_only = false);
+     float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
+     float* xn_rows() const { return tmp_; }    ///< the next STQ layer's normed input rows [kChunk][E] (fp32)
+     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))
+diff --git a/src/models/museglimmer/session_internal.hpp b/src/models/museglimmer/session_internal.hpp
+index 2c07cba8b..f2f466a2f 100644
+--- a/src/models/museglimmer/session_internal.hpp
++++ b/src/models/museglimmer/session_internal.hpp
+@@ -245,7 +245,7 @@ private:
+     bool split_window(int rows, int head, int64_t full_keys, float* logits, uint64_t shape, std::string& err);
+     void split_card_body(int card, int rows, int64_t full_keys);
+     void split_main_body(int rows, int head, int64_t full_keys, float* logits);
+-    void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0);
++    void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool taps, bool kv_only);
+     bool split_sync() const;
+     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
+     // scratch's rows hold
+diff --git a/src/models/museglimmer/session_prompt.cpp b/src/models/museglimmer/session_prompt.cpp
+index b8308ac88..747b09005 100644
+--- a/src/models/museglimmer/session_prompt.cpp
++++ b/src/models/museglimmer/session_prompt.cpp
+@@ -10,7 +10,11 @@ namespace basalt::models::museglimmer {
+ // so a prompt's rows take the same arithmetic in one call, one call a piece, or calls cut past a chunk's first window
+ // (the server's turn checkpoint). A piece read beside batch windows (r.beside, on a worker thread)
+ // runs on the prompt path's stream, paced, or (a decode window's rows) on the side scratch launched direct: it shares
+-// no scratch, stream or graph with the windows.
++// no scratch, stream or graph with the windows. A prompt-path piece that ends a drafter ring's cells or more before
++// the read's stop (the call's last token, and the rows the request says follow it) passes the drafter by: no block
++// reaches its rows (draft_reaches), so its taps and its commit are left out and the rings start again after it. One
++// that ends before that stop gives no logits and no state but its keys and values, the rows after it being read before
++// anything is saved or decoded: the model's last layer ends at them (PromptPath::forward's kv_only).
+ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
+     std::optional<core::OnDevice> on;
+     if (r.beside) on.emplace(m_.device());
+@@ -22,19 +26,23 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
+     std::string err;
+     const cudaStream_t ps = r.beside ? sh_->prompt.beside_stream() : stream_;
+     if (r.beside) cudaStreamSynchronize(stream_);   // after the session's own work
++    const int64_t stop = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);
+     int windows = 0;
+     for (int t0 = 0; t0 < r.n_tokens;) {
+         if (r.stop && r.stop()) break;
+         const int64_t at = r.pos + t0;
+         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
+         if ((at + n - 1) % kChunk >= kRows) {   // the prompt path
++            const bool drafted = ds_ && draft_reaches(*ds_, at, n, stop);
++            const bool kv_only = at + n < stop;
+             try {
+-                if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at);
+-                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
++                if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, drafted, kv_only);
++                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, drafted, kv_only);
+             } catch (const std::exception& e) {
+                 return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
+             }
+-            if (ds_) sh_->prompt.draft_commit(*ds_, n, at, ps);
++            if (drafted) sh_->prompt.draft_commit(*ds_, n, at, ps);
++            else if (ds_) note_skip(*ds_, at, n);
+             if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
+             if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
+             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
+@@ -150,7 +158,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
+         const int64_t at = pos + t0;
+         const int n = (int) std::min<int64_t>(n_rows - t0, (at / kChunk + 1) * kChunk - at);
+         try {
+-            if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at);
++            if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at, true, false);
+             else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_);
+         } catch (const std::exception& e) {
+             return {model::Status::Error, std::string("museglimmer: the picture: ") + e.what()};
+diff --git a/src/models/museglimmer/split_forward.cpp b/src/models/museglimmer/split_forward.cpp
+index b48d9829b..0cf053a54 100644
+--- a/src/models/museglimmer/split_forward.cpp
++++ b/src/models/museglimmer/split_forward.cpp
+@@ -221,11 +221,13 @@ bool Session::split_window(int rows, int head, int64_t full_keys, float* logits,
+ }
+ 
+ // ---- a prompt chunk or a picture's rows: each card's prompt path in turn, the residual and the next layer's input
+-// copied to the next card (no rounding at the cut); the main card's stream waits for the last card.
+-void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64_t pos0) {
++// copied to the next card (no rounding at the cut); the main card's stream waits for the last card. `taps`: the drafter's
++// taps of the rows are taken, a later card's on the main card. `kv_only`: PromptPath::forward's, for the card of the
++// model's last layer; no card takes that layer's rows back.
++void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64_t pos0, bool taps, bool kv_only) {
+     SplitShared& sp = *sh_->split;
+     const int E = g_.n_embd;
+-    if (tokens) sh_->prompt.chunk(tokens, n, pos0, caches_, stream_, false, m_.cut().end(0));
++    if (tokens) sh_->prompt.chunk(tokens, n, pos0, caches_, stream_, false, m_.cut().end(0), taps, kv_only);
+     else sh_->prompt.picture(pic, n, pos0, caches_, stream_, m_.cut().end(0));
+     const PromptPath* prev = &sh_->prompt;
+     cudaStream_t prev_st = stream_;
+@@ -248,7 +250,7 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
+             cudaMemcpyPeerAsync(p.a4_rows(), cd.dev, prev->a4_rows(), before.dev, basalt::prefill::fp4_dense::act_bytes(n, E), cd.stream);
+             cudaMemcpyPeerAsync(p.gs_rows(), cd.dev, prev->gs_rows(), before.dev, (size_t) n * 4, cd.stream);
+         }
+-        p.forward(m_.cut().begin(c), m_.cut().end(c), n, pos0, pos, caches_, cd.stream, false);
++        p.forward(m_.cut().begin(c), m_.cut().end(c), n, pos0, pos, caches_, cd.stream, false, taps, kv_only);
+         prev = &p;
+         prev_st = cd.stream;
+     }
+diff --git a/tests/models/museglimmer/skip_resume_test.cpp b/tests/models/museglimmer/skip_resume_test.cpp
+new file mode 100644
+index 000000000..c2ee0c7ff
+--- /dev/null
++++ b/tests/models/museglimmer/skip_resume_test.cpp
+@@ -0,0 +1,213 @@
++// tests/models/museglimmer/skip_resume_test.cpp - a read stopped right after a prompt chunk that passed the drafter by
++// (note_skip), then resumed by a read that stops sooner than the first one would have, against one session that reads the
++// same final prompt whole. Both then decode greedily with their own drafter (path windows on a split, a tree on one
++// card) and must give the same token ids; their draft acceptance may differ. The resumed read's stop is put at the ring
++// boundary of that chunk and one row either side: chunk 0 (positions 0 .. kChunk - 1) passes the drafter by when its end
++// plus the rings' cells is at most the read's stop (draft_reaches), so at the boundary B = kChunk + cells the whole read
++// skips it too, one row before B the whole read drafts it while the resumed one cannot, and one row after B both skip it.
++// Needs a Muse Glimmer pack with its drafter (argument or BASALT_MUSEGLIMMER_PACK) and a GPU (two for the split); a
++// token file (comma-separated ids, data/bench/museglimmer/prefill.ids) as the second argument gives the prompt real text,
++// else it is pseudo-random. Exits 77 without a pack or GPU.
++#include "models/museglimmer/adapter.hpp"
++#include "models/museglimmer/drafter.hpp"
++#include "models/museglimmer/pack.hpp"
++
++#include "basalt/model/multi_gpu.hpp"
++#include "basalt/program/options.hpp"
++
++#include <cuda_runtime.h>
++
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#include <functional>
++#include <memory>
++#include <sstream>
++#include <string>
++#include <vector>
++
++using namespace basalt;
++
++namespace {
++
++int g_failures = 0;
++void check(bool ok, const std::string& what) {
++    std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
++    std::fflush(stdout);
++    if (!ok) ++g_failures;
++}
++
++void need(const model::Result& e, const char* what) {
++    if (!e.ok()) {
++        std::fprintf(stderr, "%s: %s\n", what, e.message.c_str());
++        std::exit(1);
++    }
++}
++
++constexpr int kChunk = models::museglimmer::kChunk;
++constexpr int kDrafts = 15;
++
++struct Decoded {
++    std::vector<int32_t> ids;
++    long offered = 0, accepted = 0;
++};
++
++// Greedy tokens after a read that ended before position `pos`, its token `first`: a decode window of that token, then
++// windows of the anchor and the drafter's drafts, kept while they match the picks (a verified tree reports its own count).
++Decoded spec_greedy(model::ModelSession& s, int32_t first, int64_t pos, int want) {
++    Decoded d;
++    int32_t anchor = first, next = -1;
++    model::DecodeRequest r;
++    r.tokens = &anchor, r.n_tokens = 1, r.pos = pos, r.next_token = &next;
++    need(s.decode_window(r), "decode");
++    d.ids.push_back(next);
++    anchor = next;
++    ++pos;
++    while ((int) d.ids.size() < want) {
++        int32_t ids[kDrafts] = {};
++        float conf[kDrafts] = {};
++        int n = 0;
++        need(s.draft_begin(anchor, pos, kDrafts), "draft_begin");
++        need(s.draft_end(ids, conf, kDrafts, n, {}), "draft_end");
++        int32_t win[kDrafts + 1] = {anchor};
++        for (int i = 0; i < n; ++i) win[i + 1] = ids[i];
++        int32_t row[kDrafts + 1] = {};
++        int tree = -1;
++        model::DecodeRequest w;
++        w.tokens = win, w.n_tokens = n + 1, w.pos = pos, w.row_tokens = row, w.tree_accepted = &tree;
++        need(s.decode_window(w), "window");
++        int k = 0;
++        if (tree >= 0) k = tree;
++        else
++            while (k < n && ids[k] == row[k]) ++k;
++        for (int i = 0; i <= k; ++i) d.ids.push_back(row[i]);
++        d.offered += n;
++        d.accepted += k;
++        pos += k + 1;
++        anchor = row[k];
++    }
++    d.ids.resize((size_t) want);
++    return d;
++}
++
++model::Result read(model::ModelSession& s, const std::vector<int32_t>& p, int64_t from, int64_t to,
++                   const std::function<bool()>& stop = nullptr, int* reached = nullptr) {
++    model::PrefillRequest r;
++    r.tokens = p.data() + from;
++    r.n_tokens = (int) (to - from);
++    r.pos = from;
++    r.total_tokens = r.n_tokens;
++    r.rows_after = 0;
++    if (reached) r.progress = [reached, from](int k) { *reached = (int) from + k; };
++    if (stop) r.stop = stop;
++    return s.prefill_chunk(r);
++}
++
++}  // namespace
++
++int main(int argc, char** argv) {
++    const char* env = std::getenv("BASALT_MUSEGLIMMER_PACK");
++    const std::string pack = argc > 1 ? argv[1] : env ? env : "";
++    int devices = 0;
++    if (pack.empty() || cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
++        std::printf("skip: no Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) or no GPU\n");
++        return 77;
++    }
++    const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
++    int64_t cells = 0;
++    {
++        models::museglimmer::Pack pk;
++        std::string perr;
++        if (!models::museglimmer::open_pack(pack, pk, perr)) {
++            std::fprintf(stderr, "%s\n", perr.c_str());
++            return 1;
++        }
++        cells = models::museglimmer::draft_ring_cells(pk.geo.draft);
++    }
++    {
++        program::CommonOptions o;
++        o.model = pack;
++        if (a->planned_spec(o) == 0) {
++            std::printf("skip: %s carries no drafter\n", pack.c_str());
++            return 77;
++        }
++    }
++    const int64_t B = kChunk + cells;          // the ring boundary of chunk 0 for the read's stop
++    const int64_t first_stop = 3 * kChunk + cells;   // the stopped read's own stop: chunks 0, 1 and 2 pass the drafter by
++    const int tokens = 256;
++    const int stops[3] = {(int) B - 1, (int) B, (int) B + 1};
++
++    std::vector<int32_t> p;
++    if (argc > 2) {
++        std::ifstream f(argv[2]);
++        std::string tok;
++        while (std::getline(f, tok, ',')) p.push_back((int32_t) std::stol(tok));
++    }
++    const bool text = (int64_t) p.size() > first_stop + 1;
++    if (!text) {
++        p.assign((size_t) first_stop + 1, 0);
++        uint32_t x = 12345;
++        for (auto& t : p) {
++            x = x * 1664525u + 1013904223u;
++            t = 1000 + (int32_t) ((x >> 8) % 30000);
++        }
++    }
++    std::printf("drafter ring: %lld cells; chunk 0 = positions 0 .. %d; ring boundary B = %lld; first read's stop %lld; prompt %s\n",
++                (long long) cells, kChunk - 1, (long long) B, (long long) first_stop, text ? argv[2] : "pseudo-random");
++
++    for (int c = 0; c < 3; ++c) {
++        const int64_t stop = stops[c];
++        // a fresh start a case: two sessions of a 30B split leave the main card little room for more
++        model::LoadRequest req;
++        req.paths = {pack};
++        req.max_context = first_stop + tokens + 2 * kDrafts + 64;
++        req.sessions = 2;
++        req.draft = true;
++        req.spec = 16;
++        req.kv = "nvfp4";
++        if (devices >= 2) {
++            req.gpus.mode = program::GpuMode::Split;
++            req.gpus.diag_cut = 36;   // the benchmark's cut (main card first): layers 0-35, then 36-51
++            for (int dv = 0; dv < 2; ++dv) {
++                model::GpuCards::Card k;
++                k.device = dv;
++                k.index = dv;
++                k.label = "GPU " + std::to_string(dv);
++                size_t free_b = 0, total_b = 0;
++                cudaSetDevice(dv);
++                cudaMemGetInfo(&free_b, &total_b);
++                k.free = free_b;
++                req.gpus.cards.push_back(k);
++            }
++        }
++        cudaSetDevice(0);
++        model::Started started;
++        need(a->start(req, started), "start");
++        check(started.sessions.size() == 2, "two sessions start");
++        std::printf("cards: %s\n", devices >= 2 ? "two, split at layer 36" : "one");
++        model::ModelSession& resumed = *started.sessions[0];
++        model::ModelSession& whole = *started.sessions[1];
++        need(resumed.prepare(), "prepare");
++        need(whole.prepare(), "prepare");
++        // the first read, stopped after its first progress report: chunk 0, which passed the drafter by
++        int reached = 0;
++        need(read(resumed, p, 0, first_stop, [&] { return reached > 0; }, &reached), "stopped read");
++        const char* edge = stop < B ? "B - 1" : stop == B ? "B" : "B + 1";
++        std::printf("--- stop %lld (%s): the first read stopped at %d of %lld; chunk 0 in the whole read: %s\n", (long long) stop,
++                    edge, reached, (long long) first_stop, stop < B ? "drafted (0 + 2048 + cells > stop)" : "skipped");
++        check(reached == kChunk, "the first read stopped right after chunk 0 (" + std::to_string(reached) + ")");
++        // resumed: the rest up to the new, sooner stop; whole: the same final prompt in one read
++        need(read(resumed, p, kChunk, stop), "resumed read");
++        need(read(whole, p, 0, stop), "whole read");
++        const Decoded dr = spec_greedy(resumed, p[(size_t) stop], stop, tokens);
++        const Decoded dw = spec_greedy(whole, p[(size_t) stop], stop, tokens);
++        int same = 0;
++        while (same < tokens && dr.ids[(size_t) same] == dw.ids[(size_t) same]) ++same;
++        std::printf("    resumed: drafts accepted %ld of %ld | whole: %ld of %ld | first ids %d %d %d %d | identical prefix %d of %d\n",
++                    dr.accepted, dr.offered, dw.accepted, dw.offered, dr.ids[0], dr.ids[1], dr.ids[2], dr.ids[3], same, tokens);
++        check(dr.ids == dw.ids, "stop " + std::to_string(stop) + " (" + edge + "): the resumed read's " + std::to_string(tokens) +
++                                    " greedy ids are the whole read's");
++    }
++    std::printf("%s\n", g_failures ? "FAILED" : "all ok");
++    return g_failures ? 1 : 0;
++}

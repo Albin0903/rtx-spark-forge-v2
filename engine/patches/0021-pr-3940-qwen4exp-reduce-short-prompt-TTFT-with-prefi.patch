@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: giveen <giveen@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:31:55 +0100
+Subject: [PATCH 21/44] pr#3940: qwen4exp: reduce short-prompt TTFT with
+ prefill warmup and solo graph reuse (@giveen)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ serve/engine/process_batch.py       |  6 +++++-
+ serve/tests/test_parallel.py        | 13 +++++++++++++
+ src/models/qwen4exp/serve/serve.cpp | 17 ++++++++++-------
+ src/models/qwen4exp/serve/solo.cpp  |  5 ++++-
+ 4 files changed, 32 insertions(+), 9 deletions(-)
+
+diff --git a/serve/engine/process_batch.py b/serve/engine/process_batch.py
+index e2abc8916..18e535eb1 100644
+--- a/serve/engine/process_batch.py
++++ b/serve/engine/process_batch.py
+@@ -321,7 +321,11 @@ class EngineBatch:
+                         while not self.slot_q[slot].empty():
+                             self.slot_q[slot].get_nowait()
+                         with self.slot_cv:              # another request waits to be admitted: the engine waits for it
+-                            more = " more=1" if self.waiting > 0 else ""   # before its next round (BGEN more=1)
++                            # A peer handing its prompt to the engine has not joined _take_control yet.
++                            # Include it in the first admission without delaying a lone request.
++                            incoming = (not out and self.info.get("continuous") and self.batch > 1
++                                        and self.prompt_lock.locked() and sum(self.slot_busy) == 1)
++                            more = " more=1" if self.waiting or incoming else ""
+                         head = (f"BGENI {slot} {left}{gen_keys()}{more} {embeddings}" if embeddings
+                                 else f"BGEN {slot} {left}{gen_keys()}{more}")
+                         self._reset_read()
+diff --git a/serve/tests/test_parallel.py b/serve/tests/test_parallel.py
+index 181a6c914..139dc2193 100644
+--- a/serve/tests/test_parallel.py
++++ b/serve/tests/test_parallel.py
+@@ -428,6 +428,19 @@ class GiveWayCancel(unittest.TestCase):
+         e.pick_slot = lambda meet, size, session=None, pin_session=False, turns=None, prefer=None: picked
+         return e
+ 
++    def test_first_admission_notices_a_prompt_being_submitted(self):
++        for busy, waiting, incoming in [(False, 0, True), (False, 0, False), (True, 0, True), (False, 1, False)]:
++            with self.subTest(busy=busy, waiting=waiting, incoming=incoming):
++                e = self.engine([busy, False], 1, None)
++                e.info["continuous"] = 1
++                e.waiting = waiting
++                if incoming:
++                    e.prompt_lock.acquire()
++                    self.addCleanup(e.prompt_lock.release)
++                list(e._generate_batched([1, 2], {"handle": 1, "gen": 1}, 2, 4, {}, threading.Event(), None, None, None))
++                command, = [x for x in self.sent if x.startswith("BGEN ")]
++                self.assertEqual(" more=1" in command, bool(waiting or (incoming and not busy)))
++
+     def test_a_given_way_read_that_is_cancelled_clears_its_yield(self):
+         """The read gave way, the client left: `_yielded` is cleared, so the next admission is its own."""
+         e = self.engine([True, False], 1, (1, 40))
+diff --git a/src/models/qwen4exp/serve/serve.cpp b/src/models/qwen4exp/serve/serve.cpp
+index bd03c1654..554fe0033 100644
+--- a/src/models/qwen4exp/serve/serve.cpp
++++ b/src/models/qwen4exp/serve/serve.cpp
+@@ -249,11 +249,8 @@ void Engine::warm_prompt_path(Session& s) {
+     const std::vector<float> usage = drive.d.usage;   // the warm prompts' routing must not seed the first request's adaptation
+     // a pass of `n` tokens: only when its cells fit beside the cache as it is (no expert leaves the cache for them)
+     const int64_t cells0 = basalt::core::session_kv_cells(slot_state(0));
+-    int64_t read_n[2] = {0, 0};
+-    int k = 0;
+-    const auto pass = [&](int64_t n) {
++    const auto pass = [&](int64_t& n) {
+         while (n > 1024 && slot_room_wanted(0, n) > 0) n -= 256;
+-        read_n[k++ & 1] = n;
+         if (slot_room_wanted(0, n) > 0) return false;
+         std::vector<int32_t> ids((size_t) n);
+         uint32_t x = 12345u;
+@@ -277,14 +274,20 @@ void Engine::warm_prompt_path(Session& s) {
+     // Keep explicit and ordinary auto chunks warm at their own shapes. Only cap oversized auto warmups before READY.
+     constexpr int64_t kWarmChunk = 16384;
+     const int64_t chunk = o.prefill_auto ? std::min<int64_t>(o.prefill_chunk, kWarmChunk) : o.prefill_chunk;
+-    const int64_t n1 = std::min<int64_t>(chunk + 1, cap), n2 = std::min<int64_t>(chunk / 2 + 257, cap);
++    int64_t n1 = std::min<int64_t>(chunk + 1, cap), n2 = std::min<int64_t>(chunk / 2 + 257, cap);
++    // Exercise the small prefill just beyond the default verifier cutoff before
++    // READY. Neither large prompt loads all the kernels used by a short turn.
++    int64_t small = basalt::model::flag_default::short_read + 2;
++    const bool warmed_small = df_on && !mtp_on && !multi_gpu && ver.zero_doorbell() &&
++                              o.short_read < small - 1 && small < n1 && small < n2 && pass(small);
+     const bool a = pass(n1);
+     const bool b = pass(n2);
+     drive.d.usage = usage;
+     cudaDeviceSynchronize();
+     (void) cudaGetLastError();
+-    basalt::log::info("basalt serve", "prompt path warmed by two internal prompts of %lld and %lld tokens (%s) in %.1f s",
+-                      (long long) read_n[0], (long long) read_n[1], a && b ? "both read" : "one or both skipped",
++    basalt::log::info("basalt serve", "prompt path warmup: %lld and %lld tokens (%s), short warmup %lld tokens in %.1f s",
++                      (long long) n1, (long long) n2, a && b ? "both read" : "one or both skipped",
++                      (long long) (warmed_small ? small : 0),
+                       std::chrono::duration<double>(Clock::now() - t0).count());
+ }
+ 
+diff --git a/src/models/qwen4exp/serve/solo.cpp b/src/models/qwen4exp/serve/solo.cpp
+index 3405c8bab..68b63e639 100644
+--- a/src/models/qwen4exp/serve/solo.cpp
++++ b/src/models/qwen4exp/serve/solo.cpp
+@@ -43,7 +43,10 @@ bool Engine::solo_enter(int b, int64_t pos) {
+         constexpr int kSoloSets = 4;
+         constexpr int64_t kSoloSpareBytes = 208ll << 20;
+         const int sets = ver.solo_set_count();
+-        bool fresh = sets < kSoloSets;
++        // Single-GPU DFlash reuses the first slot's graphs. Retarget every width
++        // in warm_session so a width change during decode never has to update it.
++        const bool reuse = df_on && !mtp_on && !multi_gpu && ver.zero_doorbell() && sets > 0;
++        bool fresh = !reuse && sets < kSoloSets;
+         if (fresh) {
+             size_t fb = 0, tb = 0;
+             basalt::core::gpu_mem_info(&fb, &tb);

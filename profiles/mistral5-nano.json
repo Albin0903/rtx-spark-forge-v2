@@ -7,7 +7,7 @@
       "gpu": "0",
       "max-context": 65536,
       "kv": "fp8",
-      "max-running": 6,
+      "max-running": 16,
       "spec": 4,
       "vram-reserve-mib": 700,
       "ram-reserve-mib": 4096,

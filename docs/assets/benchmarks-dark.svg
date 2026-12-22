@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1152 354" width="1152" height="354" role="img" aria-label="Speed of the three models before and after" font-family="Segoe UI, Helvetica Neue, Arial, sans-serif">
+<rect x=".5" y=".5" width="1151" height="353" rx="10" fill="#191919" stroke="#303030"/>
+<text x="32" y="40" fill="#efefef" font-size="20" font-weight="600" text-anchor="start">Before and after</text>
+<rect x="32" y="56" width="12" height="12" rx="3" fill="#5c5c5c"/>
+<text x="50" y="67" fill="#9c9c9c" font-size="13" font-weight="400" text-anchor="start">previous build</text>
+<rect x="172" y="56" width="12" height="12" rx="3" fill="#338ced"/>
+<text x="190" y="67" fill="#9c9c9c" font-size="13" font-weight="400" text-anchor="start">this version</text>
+<text x="32" y="104" fill="#efefef" font-size="14" font-weight="600" text-anchor="start">Editing code, one client, tokens/s</text>
+<text x="38" y="132" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="start">Qwen4-35B-A3B (Swift)</text>
+<path d="M32 138h151.9a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-151.9z" fill="#5c5c5c"/>
+<path d="M32 151h246.0a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-246.0z" fill="#338ced"/>
+<text x="289" y="161" fill="#efefef" font-size="13" font-weight="600" text-anchor="start">526</text>
+<text x="194.894" y="148" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="start">328</text>
+<text x="38" y="194" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="start">Muse Glimmer 1.5 30B</text>
+<path d="M32 200h73.0a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-73.0z" fill="#5c5c5c"/>
+<path d="M32 213h117.2a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-117.2z" fill="#338ced"/>
+<text x="160.198" y="223" fill="#efefef" font-size="13" font-weight="600" text-anchor="start">255</text>
+<text x="115.996" y="210" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="start">162</text>
+<text x="38" y="256" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="start">Mistral 5 Nano 95B</text>
+<path d="M32 262h68.7a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-68.7z" fill="#5c5c5c"/>
+<path d="M32 275h115.3a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-115.3z" fill="#338ced"/>
+<text x="158.297" y="285" fill="#efefef" font-size="13" font-weight="600" text-anchor="start">251</text>
+<text x="111.719" y="272" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="start">153</text>
+<path d="M32 132V300" stroke="#474747"/>
+<text x="408" y="104" fill="#efefef" font-size="14" font-weight="600" text-anchor="start">Reading a 16K prompt, tokens/s</text>
+<text x="414" y="132" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="start">Qwen4-35B-A3B (Swift)</text>
+<path d="M408 138h230.4a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-230.4z" fill="#5c5c5c"/>
+<path d="M408 151h246.0a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-246.0z" fill="#338ced"/>
+<text x="665" y="161" fill="#efefef" font-size="13" font-weight="600" text-anchor="start">8,097</text>
+<text x="649.439" y="148" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="start">7,593</text>
+<text x="414" y="194" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="start">Muse Glimmer 1.5 30B</text>
+<path d="M408 200h96.5a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-96.5z" fill="#5c5c5c"/>
+<path d="M408 213h95.8a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-95.8z" fill="#338ced"/>
+<text x="514.759" y="223" fill="#efefef" font-size="13" font-weight="600" text-anchor="start">3,231</text>
+<text x="515.531" y="210" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="start">3,256</text>
+<text x="414" y="256" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="start">Mistral 5 Nano 95B</text>
+<path d="M408 262h136.9a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-136.9z" fill="#5c5c5c"/>
+<path d="M408 275h151.8a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-151.8z" fill="#338ced"/>
+<text x="570.798" y="285" fill="#efefef" font-size="13" font-weight="600" text-anchor="start">5,046</text>
+<text x="555.916" y="272" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="start">4,564</text>
+<path d="M408 132V300" stroke="#474747"/>
+<text x="784" y="104" fill="#efefef" font-size="14" font-weight="600" text-anchor="start">Writing free text, one client, tokens/s</text>
+<text x="790" y="132" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="start">Qwen4-35B-A3B (Swift)</text>
+<path d="M784 138h241.9a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-241.9z" fill="#5c5c5c"/>
+<path d="M784 151h246.0a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-246.0z" fill="#338ced"/>
+<text x="1041" y="161" fill="#efefef" font-size="13" font-weight="600" text-anchor="start">182</text>
+<text x="1036.88" y="148" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="start">179</text>
+<text x="790" y="194" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="start">Muse Glimmer 1.5 30B</text>
+<path d="M784 200h93.5a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-93.5z" fill="#5c5c5c"/>
+<path d="M784 213h93.5a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-93.5z" fill="#338ced"/>
+<text x="888.527" y="223" fill="#efefef" font-size="13" font-weight="600" text-anchor="start">71</text>
+<text x="888.527" y="210" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="start">71</text>
+<text x="790" y="256" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="start">Mistral 5 Nano 95B</text>
+<path d="M784 262h155.3a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-155.3z" fill="#5c5c5c"/>
+<path d="M784 275h159.5a4 4 0 0 1 4 4v3a4 4 0 0 1 -4 4h-159.5z" fill="#338ced"/>
+<text x="954.462" y="285" fill="#efefef" font-size="13" font-weight="600" text-anchor="start">119</text>
+<text x="950.341" y="272" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="start">116</text>
+<path d="M784 132V300" stroke="#474747"/>
+<text x="32" y="332" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="start">Lenovo RTX Spark N1X, 128 GB, Windows 11 ARM64. 22 December 2026. Temperature 0, two alternated runs a version.</text>
+</svg>

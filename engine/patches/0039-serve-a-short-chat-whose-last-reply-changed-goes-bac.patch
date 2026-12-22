@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:33:29 +0100
+Subject: [PATCH 39/44] serve: a short chat whose last reply changed goes back
+ to its slot (256 tokens and three quarters of it shared)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ serve/engine/process_slots.py | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/serve/engine/process_slots.py b/serve/engine/process_slots.py
+index 1178e92bb..fb0f9390c 100644
+--- a/serve/engine/process_slots.py
++++ b/serve/engine/process_slots.py
+@@ -13,6 +13,9 @@ from serve.engine.process_lines import request_err
+ # A prompt that shares at least this many tokens with an idle slot's conversation (up to a checkpoint, as a common
+ # system prompt) goes to that slot rather than an empty one, though it does not continue all the slot holds.
+ SHARED_HEAD_MIN = 1024
++# ... or this many, when they are most of what the slot holds: the same chat whose client drops or rewrites the last reply
++# (its reasoning, say), not another chat with the same short system prompt.
++SAME_CHAT_MIN = 256
+ 
+ 
+ class EngineSlots:
+@@ -389,7 +392,8 @@ class EngineSlots:
+             # a start the prompt shares with a slot's idle conversation without continuing all of it (a system prompt
+             # both start with, or a cancelled turn's checkpoint after the client drops the aborted reply)
+             m = meet[b]
+-            return m if 0 < m < size and (m >= SHARED_HEAD_MIN or is_cancelled(b)) else 0
++            same_chat = m >= SAME_CHAT_MIN and 4 * m >= 3 * self.slot_held[b]
++            return m if 0 < m < size and (m >= SHARED_HEAD_MIN or same_chat or is_cancelled(b)) else 0
+ 
+         def best(pool: list[int]) -> int:
+             top = max(pool, key=held_prefix)

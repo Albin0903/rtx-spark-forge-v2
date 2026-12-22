@@ -8,7 +8,7 @@
       "max-context": 65536,
       "kv": "fp16",
       "max-running": 4,
-      "spec": 8,
+      "spec": 16,
       "vram-reserve-mib": 700,
       "ram-reserve-mib": 4096,
       "prompt-cache": 32,

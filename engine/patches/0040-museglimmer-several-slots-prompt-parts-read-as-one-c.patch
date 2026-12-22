@@ -1,0 +1,348 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:51:40 +0100
+Subject: [PATCH 40/44] museglimmer: several slots' prompt parts read as one
+ chunk; a group read never runs beside a side read
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ include/basalt/core/diag.hpp                |  4 +-
+ src/models/museglimmer/drafter.cpp          |  9 ++--
+ src/models/museglimmer/prompt.cpp           | 40 ++++++++++++++-
+ src/models/museglimmer/prompt.hpp           | 14 +++++-
+ src/models/museglimmer/session_internal.hpp |  6 +++
+ src/models/museglimmer/session_prompt.cpp   | 55 +++++++++++++++++++++
+ src/program/serve/batch_round.cpp           |  2 +-
+ src/program/serve/session_request_read.cpp  | 22 +++++++--
+ src/program/serve/state.hpp                 |  1 +
+ 9 files changed, 139 insertions(+), 14 deletions(-)
+
+diff --git a/include/basalt/core/diag.hpp b/include/basalt/core/diag.hpp
+index a2adadf4d..d0550deed 100644
+--- a/include/basalt/core/diag.hpp
++++ b/include/basalt/core/diag.hpp
+@@ -1,6 +1,7 @@
+ // include/basalt/core/diag.hpp - the engine's diagnostic switches, set from the command line before any work starts.
+ #pragma once
+ 
++#include <cstdlib>
+ #include <map>
+ #include <string>
+ 
+@@ -9,7 +10,8 @@ namespace basalt::core {
+ struct Diag {
+     bool profile = false;      ///< --profile: per-stage GPU stamps of the verify window (turns PDL off; not for A/B)
+     bool wait_stats = false;   ///< --wait-stats: the MoE tail's wait counters, one report per 200 windows
+-    bool decode_timing = false;   ///< --decode-timing: the per-request decode timing line
++    /// --decode-timing (or BASALT_DECODE_TIMING, for the models that do not take the flag): the per-request decode timing line
++    bool decode_timing = std::getenv("BASALT_DECODE_TIMING") != nullptr;
+     bool gap_warnings = false;      ///< --gap-warnings[=N|all]: a warning line per decode gap over N ms (50), rate-limited; all: no per-slot limit
+     double gap_warnings_bar_ms = 50;
+     bool gap_warnings_all = false;
+diff --git a/src/models/museglimmer/drafter.cpp b/src/models/museglimmer/drafter.cpp
+index a3939eb2f..2ab50568a 100644
+--- a/src/models/museglimmer/drafter.cpp
++++ b/src/models/museglimmer/drafter.cpp
+@@ -71,7 +71,7 @@ void PromptPath::project_tap(int j, int rows, cudaStream_t st) {
+     if (j > 0) bk::add_scaled(dacc_, mlp_, nullptr, (int64_t) rows * E, st);
+ }
+ 
+-void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st) {
++void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st, int row0) {
+     if (!m_->has_drafter()) return;
+     const Geometry& g = m_->geo();
+     const DraftWeights& w = m_->drafter();
+@@ -91,9 +91,10 @@ void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream
+     };
+     const int64_t kd = (int64_t) w.g.n_kv * w.g.hd;
+     Ops ops{*this, w, kd, st};
+-    upload_positions(cpos_h_, cpos_, rows, pos0, st);
+-    wg::norm_pack(dacc_, w.hidden_norm, w.g.eps, g.n_embd, rows, dact_, nullptr, st);
+-    spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), dact_, tmp_, tmp_ + (size_t) rows * kd, cpos_, rows, ds.dk.data(),
++    int32_t* const cpos = cpos_ + (size_t) row0 * 3;   // each part's own staging: an earlier part's copy may still be queued
++    upload_positions(cpos_h_ + (size_t) row0 * 3, cpos, rows, pos0, st);
++    wg::norm_pack(dacc_ + (size_t) row0 * g.n_embd, w.hidden_norm, w.g.eps, g.n_embd, rows, dact_, nullptr, st);
++    spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), dact_, tmp_, tmp_ + (size_t) rows * kd, cpos, rows, ds.dk.data(),
+                                   ds.dv.data(), pos0, ds.cells, st);
+     note_commit(ds, pos0, rows);
+ }
+diff --git a/src/models/museglimmer/prompt.cpp b/src/models/museglimmer/prompt.cpp
+index c13d058bd..3a93d5a63 100644
+--- a/src/models/museglimmer/prompt.cpp
++++ b/src/models/museglimmer/prompt.cpp
+@@ -215,6 +215,24 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
+     forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced, taps, kv_only);
+ }
+ 
++void PromptPath::group(const int32_t* tokens, const std::vector<Part>& parts, cudaStream_t st, bool taps) {
++    const MuseGlimmerModel& m = *m_;
++    const Geometry& g = m.geo();
++    cudaEventSynchronize(staged_);
++    int rows = 0;
++    for (const Part& p : parts)
++        for (int i = 0; i < p.rows; ++i, ++rows) {
++            io_h_[rows] = tokens[rows];
++            io_h_[kChunk + rows] = (int32_t) (p.pos0 + i);
++        }
++    cudaMemcpyAsync(io_, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
++    cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
++    cudaEventRecord(staged_, st);
++    const Mat& em = m.embedding();
++    embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
++    forward(0, g.n_layers, rows, 0, io_ + kChunk, *parts[0].caches, st, false, taps, false, &parts);
++}
++
+ // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
+ // accumulation) from the matrix's values written out as bf16 for the call (exact), its tensor scale applied to the sums.
+ void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
+@@ -235,7 +253,7 @@ void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, in
+ }
+ 
+ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
+-                         cudaStream_t st, bool paced, bool taps, bool kv_only) {
++                         cudaStream_t st, bool paced, bool taps, bool kv_only, const std::vector<Part>* parts) {
+     const MuseGlimmerModel& m = *m_;
+     const Geometry& g = m.geo();
+     const int E = g.n_embd;
+@@ -263,6 +281,14 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t*
+         p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
+         p.q_out = qp_;
+         p.kv.c[0] = caches[(size_t) l];
++        if (parts) {
++            p.kv.at.n = (int32_t) parts->size();
++            for (size_t i = 0; i < parts->size(); ++i) {
++                p.kv.at.row0[i] = (*parts)[i].row0;
++                p.kv.c[i] = (*(*parts)[i].caches)[(size_t) l];
++            }
++            p.kv.at.row0[parts->size()] = rows;
++        }
+         attn_prep(p, rows, st);
+         if (kv_only && l + 1 == g.n_layers && !(taps && tap_after(l))) {   // the layer's rows have no reader
+             if (paced) cudaEventRecord(pace_[(l / kSlice) % 2], st);
+@@ -276,7 +302,17 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t*
+             a.stage_v = mlp_;
+             a.stage_bytes = stage_bytes_;
+         }
+-        attn_prompt(a, rows, st);
++        if (!parts) {
++            attn_prompt(a, rows, st);
++        } else {
++            for (const Part& s1 : *parts) {
++                AttnPrompt b = a;
++                b.q = qp_ + (size_t) s1.row0 * qd, b.gate = a.gate + (size_t) s1.row0 * QG, b.out = att_ + (size_t) s1.row0 * qd;
++                b.pos0 = s1.pos0, b.kv = (*s1.caches)[(size_t) l];
++                b.stage_k = b.stage_v = nullptr, b.stage_bytes = 0;
++                attn_prompt(b, s1.rows, st);
++            }
++        }
+         if (w.stq_o.blob) {
+             stq_prompt_gemm(dense_of(w.stq_o), att_, false, tmp_, E, rows, stq_, st);
+         } else {
+diff --git a/src/models/museglimmer/prompt.hpp b/src/models/museglimmer/prompt.hpp
+index c26f9bc77..bffe5ee17 100644
+--- a/src/models/museglimmer/prompt.hpp
++++ b/src/models/museglimmer/prompt.hpp
+@@ -40,6 +40,15 @@ public:
+     /// `kv_only`: as forward() takes it.
+     void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false,
+                int l1 = -1, bool taps = true, bool kv_only = false);
++    /// Several conversations' parts side by side in one chunk (Session::prefill_group): part i's rows row0 .. row0 + rows - 1
++    /// at positions pos0 .. of `caches`. The products run once over every row; the attention is each part's own.
++    struct Part {
++        const std::vector<SegKv>* caches = nullptr;
++        int row0 = 0, rows = 0;
++        int64_t pos0 = 0;
++    };
++    /// chunk() for `parts`, whose tokens lie end to end in `tokens`; draft_commit then takes each part at its row0.
++    void group(const int32_t* tokens, const std::vector<Part>& parts, cudaStream_t st, bool taps);
+     /// [vision] A picture's rows in place of embedded tokens: `rows` fp32 [n][n_embd] (host memory, staged before the call
+     /// returns; the projector's rows enter the residual stream as they are) at positions pos0.., at most kChunk and not past
+     /// the next multiple of kChunk, through every layer as chunk() runs them (`l1` >= 0: layers 0 .. l1 - 1).
+@@ -59,7 +68,8 @@ public:
+     /// [split] A later card's taps: into the main card's activation buffer on `main_st`.
+     void taps_to(PromptPath* main, cudaStream_t main_st) { main_ = main, main_st_ = main_st; }
+     /// The last chunk's rows (its tap sum) into a session's drafter rings at pos0 .. (drafter.cpp).
+-    void draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st);
++    /// `row0`: the rows' first in the chunk (a group's part).
++    void draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st, int row0 = 0);
+     /// Layers l0 .. l1 - 1 of a chunk of `rows` rows at positions `pos` (device, pos0..). l0 == 0: from the embedded rows
+     /// in x_rows(); l0 > 0: the caller has written x_rows() (the residual) and a4_rows(), gs_rows() (layer l0's attention
+     /// input). After it, x_rows() holds the residual and, l1 < n_layers, a4_rows(), gs_rows() layer l1's attention input.
+@@ -68,7 +78,7 @@ public:
+     /// stop: no head runs on it, and the rows after it read its keys and values alone). That layer, when it is among
+     /// these and no tap taken here follows it, ends at its keys and values, and x_rows() is then not the residual.
+     void forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
+-                 bool paced, bool taps = true, bool kv_only = false);
++                 bool paced, bool taps = true, bool kv_only = false, const std::vector<Part>* parts = nullptr);
+     float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
+     float* xn_rows() const { return tmp_; }    ///< the next STQ layer's normed input rows [kChunk][E] (fp32)
+     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))
+diff --git a/src/models/museglimmer/session_internal.hpp b/src/models/museglimmer/session_internal.hpp
+index f2f466a2f..f5d616413 100644
+--- a/src/models/museglimmer/session_internal.hpp
++++ b/src/models/museglimmer/session_internal.hpp
+@@ -128,6 +128,12 @@ protected:
+ public:
+     // session_prompt.cpp
+     model::Result prefill_chunk(const model::PrefillRequest& r) override;
++    // several waiting slots' parts as one chunk of the prompt path; alone, a prompt keeps its own read (company only)
++    int prompt_fold_window() const override { return prompt_group_rows() > 0 ? kRows : 1; }
++    bool prompt_fold_with_company() const override { return true; }
++    int64_t prompt_fold_read_limit() const override { return kRows / 4; }
++    int prompt_group_rows() const override;
++    model::Result prefill_group(model::ModelSession* const* ss, const model::PrefillRequest* rq, int n) override;
+     // [vision] a picture's rows: the encoder's region borrows the prompt path's buffers (and the room planned beside the
+     // caches) while a request's pictures are read; images_done gives it back
+     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+diff --git a/src/models/museglimmer/session_prompt.cpp b/src/models/museglimmer/session_prompt.cpp
+index 747b09005..292a0c3ef 100644
+--- a/src/models/museglimmer/session_prompt.cpp
++++ b/src/models/museglimmer/session_prompt.cpp
+@@ -3,6 +3,8 @@
+ 
+ #include "basalt/vision/video.hpp"
+ 
++#include <cstdlib>
++
+ namespace basalt::models::museglimmer {
+ 
+ // A prompt read in pieces of the canonical grid (each ends at the next multiple of kChunk of the absolute position): a
+@@ -73,6 +75,59 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
+     return {};
+ }
+ 
++int Session::prompt_group_rows() const {
++    static const bool on = [] {   // BASALT_PROMPT_GROUP=0: every slot reads its own prompt
++        const char* v = std::getenv("BASALT_PROMPT_GROUP");
++        return !v || std::string(v) != "0";
++    }();
++    return on && !alone() && !m_.cut().split() ? kChunk : 0;
++}
++
++// Several sessions' prompt parts as one chunk: the weights are read once for the group, each part's attention, caches and
++// drafter rings are its own session's.
++model::Result Session::prefill_group(model::ModelSession* const* ss, const model::PrefillRequest* rq, int n) {
++    int rows = 0;
++    bool fits = n > 1;
++    for (int i = 0; i < n; ++i) {
++        rows += rq[i].n_tokens;
++        fits = fits && rq[i].n_tokens > 0 && rq[i].pos + rq[i].n_tokens <= m_.context();
++    }
++    if (!fits || rows > kChunk) return model::ModelSession::prefill_group(ss, rq, n);
++    std::vector<int32_t> tok;
++    std::vector<PromptPath::Part> parts;
++    bool taps = false;
++    for (int i = 0; i < n; ++i) {
++        Session& s = *static_cast<Session*>(ss[i]);
++        const int64_t pos = rq[i].pos;
++        if (s.stale_ && pos > 0) return stale();
++        if (model::Result b = s.kv_back(pos + rq[i].n_tokens); !b.ok()) return b;
++        if (cudaStreamSynchronize(s.stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the session stream failed"};
++        s.hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) s.hist_.size()));
++        parts.push_back({&s.caches_, (int) tok.size(), rq[i].n_tokens, pos});
++        tok.insert(tok.end(), rq[i].tokens, rq[i].tokens + rq[i].n_tokens);
++        taps = taps || s.ds_;
++    }
++    for (int i = 0; i < n; ++i) static_cast<Session*>(ss[i])->stale_ = true;   // until the rows are in
++    std::string err;
++    try {
++        sh_->prompt.group(tok.data(), parts, stream_, taps);
++        for (int i = 0; i < n; ++i)
++            if (Session& s = *static_cast<Session*>(ss[i]); s.ds_)
++                sh_->prompt.draft_commit(*s.ds_, parts[(size_t) i].rows, parts[(size_t) i].pos0, stream_, parts[(size_t) i].row0);
++    } catch (const std::exception& e) {
++        return {model::Status::Error, std::string("museglimmer: the group read: ") + e.what()};
++    }
++    if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
++    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the group read failed"};
++    for (int i = 0; i < n; ++i) {
++        Session& s = *static_cast<Session*>(ss[i]);
++        s.hist_.insert(s.hist_.end(), rq[i].tokens, rq[i].tokens + rq[i].n_tokens);
++        s.head_rows_ = 0;   // no logits for these rows
++        s.stale_ = false;
++    }
++    return {};
++}
++
+ // ---- [vision] pictures (vision/encoder.hpp): each <|patch|> run's rows are the projector's, read in place of the tokens'
+ // embeddings after their norm, at plain sequential positions and under the causal mask, as a prompt's chunks are.
+ model::Result Session::lend_encoder() {
+diff --git a/src/program/serve/batch_round.cpp b/src/program/serve/batch_round.cpp
+index 529bcf0b5..e84e4903d 100644
+--- a/src/program/serve/batch_round.cpp
++++ b/src/program/serve/batch_round.cpp
+@@ -802,7 +802,7 @@ bool Runtime::batch_round() {
+ // whether one ran. A part of a window's rows waits for the batch windows unless a longer one is read anyway.
+ bool Runtime::group_read(const std::vector<int>& act, bool& read) {
+     const int cap = slot_session(act[0]).prompt_group_rows();
+-    if (cap <= 0) return true;
++    if (cap <= 0 || beside_reading) return true;
+     const auto part = [&](int b) {
+         const BSlot& sl = bs[(size_t) b];
+         return folded_prompt_rows(sl.p, (int64_t) sl.pend.size(), sl.pend_check, cap);
+diff --git a/src/program/serve/session_request_read.cpp b/src/program/serve/session_request_read.cpp
+index a24cb57f7..1895c4af5 100644
+--- a/src/program/serve/session_request_read.cpp
++++ b/src/program/serve/session_request_read.cpp
+@@ -197,7 +197,12 @@ Flow SessionRequest::read_to(int64_t to) {
+     // The checkpoint this part ends with. A turn checkpoint the model may save behind its read end is read past to the
+     // last prompt token: the cut would leave a short part of its own (with the model's own chunking, same rows, same bits).
+     int64_t ck_to = part_checkpoint(to) ? to : -1;
+-    if (rt_.session().prompt_fold_window() <= 1 && !rt_.session().prefill_yieldable() &&
++    const bool batch = batch_first || (runtime_.slot0_solo() && runtime_.admit_slot == 0);
++    bool company = runtime_.admit_hold;   // BGEN more=1: the server has another request waiting for admission
++    for (const BSlot& sl : rt_.bs) company = company || (sl.active && !sl.pend.empty());
++    const bool folds = rt_.session().prompt_fold_window() > 1 &&
++                       (!rt_.session().prompt_fold_with_company() || (company && batch));
++    if (!folds && !rt_.session().prefill_yieldable() &&
+         lag_turn_checkpoint(to, turn_at, n - 1, rt_.session().checkpoint_lag_rows())) {
+         ck_to = turn_at;
+         to = n - 1;
+@@ -228,9 +233,6 @@ Flow SessionRequest::read_to(int64_t to) {
+         }
+     }
+     int fw = rt_.session().prompt_fold_window();
+-    const bool batch = batch_first || (runtime_.slot0_solo() && runtime_.admit_slot == 0);
+-    bool company = runtime_.admit_hold;   // BGEN more=1: the server has another request waiting for admission
+-    for (const BSlot& sl : rt_.bs) company = company || (sl.active && !sl.pend.empty());
+     if (fw > 1 && rt_.session().prompt_fold_with_company()) {   // alone, the prompt reads in one go: sharing windows pays beside other requests
+         if (!company || !batch) fw = 1;   // only a request that reads in a batch slot folds
+     }
+@@ -510,6 +512,13 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
+     req.beside = true;
+     std::atomic<bool> done{false};
+     basalt::model::Result res;
++    // the parts the running slots still owe as a group read go first: the chunk takes the prompt path's buffers
++    if (ses.prompt_group_rows() > 0)
++        for (int i = 0; i < 64 && !failed && rt_.beside_window_ready(); ++i) {
++            if (std::none_of(rt_.bs.begin(), rt_.bs.end(), [](const BSlot& sl) { return sl.active && !sl.pend.empty(); })) break;
++            if (!rt_.next_batch_window()) failed = true;
++        }
++    if (failed) return res;
+     std::thread worker([&] {   // (a session makes its own card current for a prompt read, on any thread)
+         res = ses.prefill_chunk(req);
+         done.store(true, std::memory_order_release);
+@@ -518,6 +527,11 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
+     struct Release {
+         ~Release() { basalt::model::batch_capture_held().store(false); }
+     } release;
++    struct Reading {
++        bool& on;
++        explicit Reading(bool& b) : on(b) { on = true; }
++        ~Reading() { on = false; }
++    } reading(runtime_.beside_reading);
+     // each step: the running slots' round first, then the chunk takes the step's budget (model::step_tokens)
+     auto& credit = basalt::model::beside_credit();
+     const bool paced = ses.prefill_beside_paced();
+diff --git a/src/program/serve/state.hpp b/src/program/serve/state.hpp
+index 0a350ddd2..b1823edd5 100644
+--- a/src/program/serve/state.hpp
++++ b/src/program/serve/state.hpp
+@@ -620,6 +620,7 @@ public:
+     std::vector<basalt::kernels::SamplerParams> slot_sampling{};
+     void slot_window_begin(int b, SlotWin& w, int limit);
+     bool group_read(const std::vector<int>& act, bool& read);
++    bool beside_reading = false;   ///< a chunk runs beside the windows: the prompt path's buffers are its own
+     bool slot_window_finish(int b, SlotWin& w);
+     bool slot_window_accept(int b, SlotWin& w);
+     /// The window's tokens written to the client (a no-op for a slot reading its prompt, or once written): called ahead of the

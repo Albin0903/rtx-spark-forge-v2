@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Keven Crick <317700255+Keven-Crick@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 08:23:42 +0000
+Subject: [PATCH 14/44] serve: clamp confident-share theta reference to 8 slots
+
+When --max-running exceeds 8, batch_confident_shares() divided busy by slots, halving theta at c=8 and inflating speculative window widths. Clamp the denominator reference to min(slots, 8) so c>=8 retains the standard 0.50 threshold while lighter loads (c < 8) still scale down.
+
+(cherry picked from commit 5e4703f21eb5cde3d30fc878c40251ea5d069f05)
+---
+ src/program/serve/batch_plan.hpp  | 3 ++-
+ tests/program/batch_plan_test.cpp | 6 ++++++
+ 2 files changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/src/program/serve/batch_plan.hpp b/src/program/serve/batch_plan.hpp
+index 631a3b41f..2370a5849 100644
+--- a/src/program/serve/batch_plan.hpp
++++ b/src/program/serve/batch_plan.hpp
+@@ -65,7 +65,8 @@ inline std::vector<int> batch_confident_shares(const std::vector<std::vector<dou
+     if (n == 0) return {};
+     if ((int) n > cap) return std::vector<int>(n, cap);
+     const size_t busy = active_slots > 0 ? std::max<size_t>(n, (size_t) active_slots) : n;
+-    const double theta = std::max(0.05, kConfident * (double) busy / (double) std::max<size_t>(busy, (size_t) slots));
++    const size_t ref_slots = std::min<size_t>((size_t) slots, 8);
++    const double theta = std::max(0.05, kConfident * (double) busy / (double) std::max<size_t>(busy, ref_slots));
+     std::vector<int> rows(n, 1);
+     int total = 0;
+     for (size_t i = 0; i < n; ++i) {
+diff --git a/tests/program/batch_plan_test.cpp b/tests/program/batch_plan_test.cpp
+index 4ee046248..e33e7fa19 100644
+--- a/tests/program/batch_plan_test.cpp
++++ b/tests/program/batch_plan_test.cpp
+@@ -469,6 +469,12 @@ int run_batch_plan_test() {
+         const std::vector<std::vector<double>> half = {{0.8, 0.7, 0.35, 0.2}, {0.8, 0.7, 0.35, 0.2}};
+         check(batch_confident_shares(half, 4, 8, 4) == Rows({3, 3}),
+               "batch_confident_shares: active_slots preserves full-round theta (0.50 vs 0.25)");
++        const std::vector<std::vector<double>> c8(8, {0.8, 0.7, 0.35, 0.2});
++        check(batch_confident_shares(c8, 16, 64, 8) == Rows(8, 3),
++              "batch_confident_shares: slots=16 at busy=8 keeps theta=0.50 instead of halving to 0.25");
++        const std::vector<std::vector<double>> c4(4, {0.8, 0.7, 0.35, 0.2});
++        check(batch_confident_shares(c4, 16, 64, 4) == Rows(4, 4),
++              "batch_confident_shares: slots=16 at busy=4 lowers theta to 0.25");
+     }
+ 
+     {   // GroupPolicy: the groups a round takes follow what the rounds measured

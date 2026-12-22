@@ -1,0 +1,10 @@
+{
+  "measured": "22 December 2026",
+  "machine": "Lenovo RTX Spark N1X, 128 GB, Windows 11 ARM64",
+  "before": "previous build",
+  "charts": [
+    {"title": "Editing code, one client", "unit": "tokens/s", "rows": [["Qwen4-35B-A3B (Swift)", 328, 526], ["Muse Glimmer 1.5 30B", 162, 255], ["Mistral 5 Nano 95B", 153, 251]]},
+    {"title": "Reading a 16K prompt", "unit": "tokens/s", "rows": [["Qwen4-35B-A3B (Swift)", 7593, 8097], ["Muse Glimmer 1.5 30B", 3256, 3231], ["Mistral 5 Nano 95B", 4564, 5046]]},
+    {"title": "Writing free text, one client", "unit": "tokens/s", "rows": [["Qwen4-35B-A3B (Swift)", 179, 182], ["Muse Glimmer 1.5 30B", 71, 71], ["Mistral 5 Nano 95B", 116, 119]]}
+  ]
+}

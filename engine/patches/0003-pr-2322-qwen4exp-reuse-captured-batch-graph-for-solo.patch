@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aleka07 <aleka07@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:37:15 +0100
+Subject: [PATCH 03/44] pr#2322: qwen4exp: reuse captured batch graph for solo
+ DFlash2 drafting on WDDM (@aleka07)
+
+---
+ .../basalt/models/qwen4exp/decode/dflash2.hpp   |  4 +++-
+ src/models/qwen4exp/serve/commands.cpp          | 17 ++++++++++-------
+ src/models/qwen4exp/serve/solo.cpp              | 17 +++++++++++++++--
+ 3 files changed, 28 insertions(+), 10 deletions(-)
+
+diff --git a/include/basalt/models/qwen4exp/decode/dflash2.hpp b/include/basalt/models/qwen4exp/decode/dflash2.hpp
+index 9e394f21d..bf4b83b8b 100644
+--- a/include/basalt/models/qwen4exp/decode/dflash2.hpp
++++ b/include/basalt/models/qwen4exp/decode/dflash2.hpp
+@@ -195,6 +195,9 @@ public:
+     /// Read compact row i of launch gen. Its first read waits for the entire batch.
+     bool take_batch(uint64_t gen, int i, cudaStream_t s, int32_t* ids, float* conf, int max_n, int& out_n, std::string& err);
+ 
++    /// Releases captured batched draft CUDA graphs so they can be recaptured on subsequent drafts.
++    void destroy_batch_graphs();
++
+     double ms_draft = 0;
+     int64_t rounds = 0;
+ 
+@@ -220,7 +223,6 @@ private:
+                     std::string& err, const kernels::CandidateDraw* draws = nullptr, int out_bank = 0);
+     bool emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev, cudaStream_t s, std::string& err);
+     bool retire_scratch(std::string& err);
+-    void destroy_batch_graphs();
+     void pre_attn(int l, cudaStream_t s);    // layer l from its input up to q, k and v
+     void post_attn(int l, cudaStream_t s);   // layer l from its attention's output to its output
+     void head_pick(cudaStream_t s, const kernels::CandidateDraw* draw_in);   // the head's candidates and the path through them
+diff --git a/src/models/qwen4exp/serve/commands.cpp b/src/models/qwen4exp/serve/commands.cpp
+index 21380b48a..89aefff03 100644
+--- a/src/models/qwen4exp/serve/commands.cpp
++++ b/src/models/qwen4exp/serve/commands.cpp
+@@ -126,13 +126,16 @@ bool Engine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
+         basalt::log::info("basalt serve", "WAKE: the RAM copy registered again beside the caches' refill "
+                           "in %.0f ms", std::chrono::duration<double, std::milli>(Clock::now() - tp).count());
+     }
+-    if (down && verr.empty() && cards_idle("SLEEP", verr) && src.complement_ready()) {
+-        const auto tu = Clock::now();
+-        if (src.unpin_complement(uerr))
+-            basalt::log::info("basalt serve", "SLEEP: the RAM copy's registration dropped in %.0f ms",
+-                              std::chrono::duration<double, std::milli>(Clock::now() - tu).count());
+-        else
+-            basalt::log::info("basalt serve", "SLEEP: the RAM copy stays registered (%s)", uerr.c_str());
++    if (down && verr.empty() && cards_idle("SLEEP", verr)) {
++        if (df_on) dflash2.destroy_batch_graphs();
++        if (src.complement_ready()) {
++            const auto tu = Clock::now();
++            if (src.unpin_complement(uerr))
++                basalt::log::info("basalt serve", "SLEEP: the RAM copy's registration dropped in %.0f ms",
++                                  std::chrono::duration<double, std::milli>(Clock::now() - tu).count());
++            else
++                basalt::log::info("basalt serve", "SLEEP: the RAM copy stays registered (%s)", uerr.c_str());
++        }
+     }
+     bool any_peer_fail = false;
+     for (size_t i = 0; i < all_peers.size(); ++i) {
+diff --git a/src/models/qwen4exp/serve/solo.cpp b/src/models/qwen4exp/serve/solo.cpp
+index a0fde2f56..3405c8bab 100644
+--- a/src/models/qwen4exp/serve/solo.cpp
++++ b/src/models/qwen4exp/serve/solo.cpp
+@@ -7,6 +7,7 @@
+ #include "basalt/core/device_copy.hpp"
+ #include "basalt/core/gpu_mem_info.hpp"
+ #include "basalt/models/qwen4exp/shared_names.hpp"
++#include "basalt/platform/system.hpp"
+ #include "session.hpp"
+ 
+ #include <utility>
+@@ -330,8 +331,17 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
+         draw.pos0 = pos;
+         draw_ptr = &draw;
+     }
+-    if (!dflash2.draft(sess, anchor, pos, s, e, draw_ptr))
++    // A sampled solo window verifies against the dedicated solo proposal bank.
++    // Only draft() writes that bank. The batch graph writes the session's proposal instead.
++    const bool use_batch_graph = !draw_ptr && basalt::platform::gpu_memory_pages();
++    uint64_t batch_gen = 0;
++    if (use_batch_graph) {
++        if (!dflash2.draft_batch(&sess, &anchor, &pos, 1, s, e, draw_ptr))
++            return {Status::Error, e};
++        batch_gen = dflash2.launch_gen();
++    } else if (!dflash2.draft(sess, anchor, pos, s, e, draw_ptr)) {
+         return {Status::Error, e};
++    }
+     using Host = basalt::core::DecodeHostTiming;
+     Host::mark(Host::kDraftLaunch);
+     const bool flushed = ver.commit_flush(ce);
+@@ -345,7 +355,10 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
+         basalt::kernels::ngram_rows(&anchor, state->ple_prev, 1, state->ple.consts, rows);
+         state->ple.table->prefetch_batch(rows, 1);
+     }
+-    if (!dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e)) {
++    const bool took = use_batch_graph
++                          ? dflash2.take_batch(batch_gen, 0, s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e)
++                          : dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e);
++    if (!took) {
+         clear_solo_proposal();
+         return {Status::Error, e};
+     }

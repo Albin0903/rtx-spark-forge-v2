@@ -1,0 +1,1486 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: nickzam <nickzam@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:32:22 +0100
+Subject: [PATCH] pr#3937: qwen4exp: a prompt read beside the running slots runs on half of the card's SMs (@nickzam) (resolved against our base)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ cmake/core_libs.cmake                         |   2 +-
+ cmake/model_libs.cmake                        |   4 +
+ cmake/tests_host.cmake                        |   7 ++
+ docs/architecture/continuous.md               |  15 ++-
+ include/basalt/core/green_ctx.hpp             |  27 +++++
+ include/basalt/model/adapter.hpp              |  11 ++
+ .../basalt/models/qwen4exp/decode/dflash2.hpp |   3 +
+ .../basalt/models/qwen4exp/prefill/gemm.hpp   |   2 +
+ .../models/qwen4exp/prefill/prefill.hpp       |   8 ++
+ src/core/green_ctx.cpp                        |  98 +++++++++++++++
+ src/model/batch_check.cpp                     |  73 +++++++-----
+ src/models/qwen4exp/adapter.cpp               |   5 +-
+ src/models/qwen4exp/decode/dflash2.cpp        |   2 +-
+ src/models/qwen4exp/decode/kv_arena.cpp       |  31 ++++-
+ src/models/qwen4exp/prefill/gemm.cu           |   6 +
+ src/models/qwen4exp/prefill/layout.cpp        |  13 ++
+ src/models/qwen4exp/prefill/lifecycle.cpp     |   2 +-
+ src/models/qwen4exp/prefill/run.cpp           |   4 +-
+ src/models/qwen4exp/prefill/state.hpp         |   1 +
+ src/models/qwen4exp/serve/beside_mail.hpp     |  76 ++++++++++++
+ src/models/qwen4exp/serve/engine.hpp          |  18 +++
+ src/models/qwen4exp/serve/kv.cpp              |   7 ++
+ src/models/qwen4exp/serve/prompt_read.cpp     |  34 +++++-
+ src/models/qwen4exp/serve/serve.cpp           |  14 ++-
+ src/models/qwen4exp/serve/session.cpp         |  28 +++++
+ src/models/qwen4exp/serve/session.hpp         |  15 ++-
+ src/models/qwen4exp/serve/slots.cpp           | 112 ++++++++++++++++++
+ src/models/qwen4exp/serve/verify.cpp          |   1 +
+ src/program/serve/prompt_window.hpp           |  17 ++-
+ src/program/serve/session_engine.cpp          |   6 +
+ src/program/serve/session_request_read.cpp    |  19 ++-
+ src/program/serve/session_runtime.hpp         |   2 +
+ tests/core/green_ctx_test.cu                  |  93 +++++++++++++++
+ .../qwen4exp/serve/beside_mail_test.cpp       | 101 ++++++++++++++++
+ tests/program/batch_plan_test.cpp             |  23 ++++
+ 35 files changed, 824 insertions(+), 56 deletions(-)
+ create mode 100644 include/basalt/core/green_ctx.hpp
+ create mode 100644 src/core/green_ctx.cpp
+ create mode 100644 src/models/qwen4exp/serve/beside_mail.hpp
+ create mode 100644 tests/core/green_ctx_test.cu
+ create mode 100644 tests/models/qwen4exp/serve/beside_mail_test.cpp
+
+diff --git a/cmake/core_libs.cmake b/cmake/core_libs.cmake
+index a998abb8b..9b7032671 100644
+--- a/cmake/core_libs.cmake
++++ b/cmake/core_libs.cmake
+@@ -17,7 +17,7 @@ endif()
+ 
+ # ---- core (GPU runtime) ---------------------------------------------
+ add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/ram_load.cpp src/core/shared_ram.cpp src/core/ram_table.cpp src/core/vmm.cpp src/core/kv_reservoir.cpp src/core/elastic_array.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
+-                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/host_range_lock.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp)
++                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/host_range_lock.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp src/core/green_ctx.cpp)
+ target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+ # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
+ # cudaEventQuery: the .cu sources get cudart through the CUDA language rules, a .cpp does not, and the
+diff --git a/cmake/model_libs.cmake b/cmake/model_libs.cmake
+index f98d34d84..1b2baab32 100644
+--- a/cmake/model_libs.cmake
++++ b/cmake/model_libs.cmake
+@@ -140,6 +140,10 @@ if(BUILD_TESTING)
+   target_include_directories(qwen4exp_regrow_refill_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+   target_link_libraries(qwen4exp_regrow_refill_test PRIVATE warnings)
+   basalt_cpu_test(NAME qwen4exp_regrow_refill_test COMMAND qwen4exp_regrow_refill_test)
++  add_executable(qwen4exp_beside_mail_test tests/models/qwen4exp/serve/beside_mail_test.cpp)
++  target_include_directories(qwen4exp_beside_mail_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
++  target_link_libraries(qwen4exp_beside_mail_test PRIVATE warnings)
++  basalt_cpu_test(NAME qwen4exp_beside_mail_test COMMAND qwen4exp_beside_mail_test)
+   # the drafter's last-layer tap is the model's end, not a prompt split's stage end (#2082; host only)
+   add_executable(qwen4exp_prefill_tap_slot_test tests/models/qwen4exp/prefill/prefill_tap_slot_test.cpp)
+   target_include_directories(qwen4exp_prefill_tap_slot_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+diff --git a/cmake/tests_host.cmake b/cmake/tests_host.cmake
+index 200f0018e..81e2d3cd0 100644
+--- a/cmake/tests_host.cmake
++++ b/cmake/tests_host.cmake
+@@ -12,6 +12,13 @@ basalt_cpu_test(NAME platform_memory_test COMMAND platform_memory_test)
+ add_executable(gpu_mem_info_test tests/core/gpu_mem_info_test.cpp)
+ target_link_libraries(gpu_mem_info_test PRIVATE core ${_gpu_runtime_target})
+ basalt_cpu_test(NAME gpu_mem_info_test COMMAND gpu_mem_info_test)
++# half of the card's SMs: the share's size (CPU only), and which SMs a kernel on its stream runs on (needs a GPU).
++add_executable(green_ctx_test tests/core/green_ctx_test.cu)
++target_link_libraries(green_ctx_test PRIVATE core ${_gpu_runtime_target})
++basalt_embed_manifest(green_ctx_test)
++basalt_cpu_test(NAME green_ctx_size_test COMMAND green_ctx_test --cpu)
++basalt_gpu_test(NAME green_ctx_test COMMAND green_ctx_test)
++set_tests_properties(green_ctx_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+ 
+ # A path carried as UTF-8 reaching the OS intact: the seam in both directions, and a path past 260 chars
+ # (longPathAware). The program also runs itself as a child with a non-ASCII name as one argument, which is how a
+diff --git a/docs/architecture/continuous.md b/docs/architecture/continuous.md
+index b0b9cdac7..d10058913 100644
+--- a/docs/architecture/continuous.md
++++ b/docs/architecture/continuous.md
+@@ -132,7 +132,7 @@ These are the limits a model states today, and why:
+ | Hy4-flash | windows of 8 rows a slot up to 64 (`batch_rows`); reads alone (`reads_beside` false, `prefill_window_rows` 0) | a window of more rows than a session's own (8) runs on the card's wide buffers, its products in tiles of 8 columns (each row bitwise what it is alone) and its experts asked of the tier once for all its rows (`start_cpu_rows`, `fetch_rows`); the prompt path lends the expert tier and the CPU pool that the windows use |
+ | Hy4-flash | a batch window's graphs keyed by a row bucket (multiples of 8) | its layers' graphs are the card's, shared by every slot; the rows past a window's own run the graphs' row-wise kernels and are never read |
+ | Qwen3.8-Flash-Next | up to 16 rows per batch slot or 32 rows in a solo window | the device planner has 256 entries (`kDmCap`), enough for 25 rows at ten experts per token. The kernels of 8 columns (`hc_fused`, `dense_tc`, the heads) run a wider window in tiles of 8, each row bitwise what it is alone |
+-| Qwen3.8-Flash-Next, Qwen4-35B-A3B | while other slots decode, prompt chunks of 8192 rows between windows (`prefill_beside_rows` past its grid); a read of two chunks or less stays one part (`prefill_between_min_rows`); an alone read on one card with every expert resident and room for its own prompt buffers goes in parts of 65536 rows (`prefill_alone_rows`), none under 16384 (`prefill_alone_min_rows`); other alone reads stay one part | the prompt path lends the expert cache's tail and the CPU pool, which the windows use, so a chunk gives the borrowed slots back at its end; a read of 16K stalls the slots about as long as a split read's longest stall; a peer's prompt split reads a whole part as a pipeline over both cards, which a grid cut for windows between its chunks would restart a chunk at a time |
++| Qwen3.8-Flash-Next, Qwen4-35B-A3B | while other slots decode, prompt chunks of 8192 rows: beside the windows on one card with every expert and the K/V resident, room for the read's own buffers, no MTP drafter and no picture in the read or in what its slot keeps (`Engine::read_beside_ok`, asked at every chunk; no chunk of a longer read under 2048 rows (`prefill_running_min_rows`), and only a read under 1024 rows stays one part); else between windows (`prefill_beside_rows` past its grid); a read of two chunks or less stays one part (`prefill_between_min_rows`); an alone read on one card with every expert resident and room for its own prompt buffers goes in parts of 65536 rows (`prefill_alone_rows`), none under 16384 (`prefill_alone_min_rows`); other alone reads stay one part | the prompt path lends the expert cache's tail and the CPU pool, which the windows use, so a chunk gives the borrowed slots back at its end; a read of 16K stalls the slots about as long as a split read's longest stall; a peer's prompt split reads a whole part as a pipeline over both cards, which a grid cut for windows between its chunks would restart a chunk at a time |
+ | Qwen4-35B-A3B | same slot limits as Flash-Next. At eight experts per token, the device can plan 32 rows | its hyper-connection reads (`hc8`, at the 2048 widths) run a wider window in tiles of 8 rows, each row bitwise what it is alone |
+ | Qwen3.8-Flash-Next, Qwen4-35B-A3B, `--kv` k8v4 or streamed fp16 | every slot runs the verifier's solo windows, the slots taking turns (`batch_rows` 0, no `init_slots`) | the segment attention of batch windows reads unrotated INT8, K8V5, NVFP4 (resident or streamed) or resident FP16 K/V; k8v4 and streamed FP16 have no such kernel, so their rounds are one window a slot, not one window for the round |
+ | Qwen3.8-Flash-Next, `--kv-resident`, `--vram-elastic` or a context the elastic base covers | no pool: `--max-running N` slots, each holding its whole context (or its resident K/V budget) | the elastic KV maps cells from a shared pool; a resident budget is a fixed per-slot K/V window |
+@@ -166,13 +166,22 @@ layers (`model/beside.hpp`), then the next round runs. A read gives way at a chu
+ request when the server asks (`BYIELD`): its slot keeps the part read, and the same request goes on from there. The chunk runs at the greatest stream priority and the windows at the lowest; the chunk holds its next layers
+ while a round's drafts run (`beside_yield`), so short launches never queue behind its long blocks. The rounds go on whatever
+ waits in the engine's queue behind the read (the next request's command is taken once the read is done either way). A model
+-spends the budget between slices of its layers with `model::beside_take`; Gemma 4's short pieces beside windows run on a
++spends the budget between slices of its layers with `model::beside_take`; one that returns false from `prefill_beside_paced` is not
++held, and the stream priorities alone share the card. Work of a chunk that touches state the windows use is posted to the
++serving thread (`beside_service`), and nothing on the chunk's thread may wait for the whole device: a solo window's kernels
++wait on the host, so such a wait would never return. Qwen4-35B-A3B's chunk runs on half of the card's SMs (a green
++context, `core/green_ctx.hpp`, split off at the start), so a window always finds the other half free; the windows, and a read
++with no slot running, keep the whole card. Where the toolkit (before CUDA 13.1), the driver or the card allows no such share, the
++chunk runs on the whole card too. Gemma 4's short pieces beside windows run on a
+ side scratch of their own. A model that cannot read
+ beside windows returns 0 from `prefill_window_rows`, and its reads stay exclusive. A chunk shorter than the model's
+ `prefill_beside_rows` (one it reads as decode windows, on the windows' own scratch) is read on the serving thread between
+ rounds, as is every chunk of a model that returns more rows than its grid (`PrefillRequest::between` says the windows run
+ between its chunks). Those windows too go on whatever waits behind the read. A model keeps a read beside running slots
+-whole when it is shorter than `prefill_between_min_rows` (0 by default), decided once a read.
++whole when it is shorter than `prefill_between_min_rows` (0 by default), decided once a read. A model that
++states `prefill_running_min_rows` (0 by default) has no chunk that short beside running slots unless the read is, and its cuts
++lie multiples of 256 rows from the read's start: Qwen4-35B-A3B's prompt attention computes 8 neighboring rows of a chunk
++together, and a cut inside such a group would change the bits of the rows after it.
+ 
+ With no slot running, an admission reads in parts of `prefill_alone_rows`, and can give way to a shorter request between two.
+ A first or last part shorter than `prefill_alone_min_rows` (0 by default) is read with its neighbor: Qwen3.8-Flash-Next and
+diff --git a/include/basalt/core/green_ctx.hpp b/include/basalt/core/green_ctx.hpp
+new file mode 100644
+index 000000000..4e6ecd467
+--- /dev/null
++++ b/include/basalt/core/green_ctx.hpp
+@@ -0,0 +1,27 @@
++// include/basalt/core/green_ctx.hpp - half of the current card's SMs (a green context) and streams confined to it.
++//
++// Work on such a stream runs on the share's SMs only, whatever context is current: kernels, cuBLAS calls and graphs
++// captured there keep the limit, and events and copies work across the share and the rest of the card as usual.
++#pragma once
++
++#include <string>
++
++namespace basalt::core::green {
++
++/// The most SMs at or under half of `card` that the card splits off: a multiple of `step`. 0: none, or fewer than `least`.
++constexpr int half_share(int card, int step, int least) {
++    const int n = card > 0 && step > 0 ? card / 2 / step * step : 0;
++    return n >= least ? n : 0;
++}
++
++/// Makes the share on the current device, once per process. False, with `why`, when the toolkit or the driver has no green
++/// contexts or the card cannot be split so.
++bool init_half(std::string& why);
++/// The SMs of the share (0: none).
++int sms();
++/// The SMs of the whole card (0 without a share).
++int card_sms();
++/// A new non-blocking stream confined to the share; null without a share or when the call fails.
++void* stream();
++
++}  // namespace basalt::core::green
+diff --git a/include/basalt/model/adapter.hpp b/include/basalt/model/adapter.hpp
+index 30671a874..5ca245240 100644
+--- a/include/basalt/model/adapter.hpp
++++ b/include/basalt/model/adapter.hpp
+@@ -207,9 +207,20 @@ public:
+     /// The fewest rows a chunk of that grid holds; a shorter first or last one is read with its neighbor (a model whose
+     /// prompt path computes a short chunk in another precision). 0: the first and last chunks are what the grid leaves.
+     virtual int prefill_alone_min_rows() const { return 0; }
++    /// The fewest rows a chunk of a longer read holds while other slots decode; with one, the cuts lie multiples of 256 rows
++    /// from the read's start, off the grid. Under half of prefill_window_rows. 0: the first and last chunks are what the grid leaves.
++    virtual int prefill_running_min_rows() const { return 0; }
+     /// The fewest rows of such a chunk that read beside the windows; a shorter chunk is read on the serving thread between
+     /// rounds (a model that reads it as decode windows on the windows' scratch).
+     virtual int prefill_beside_rows() const { return 1; }
++    /// The position the next chunks read from (what the slot holds past it is replaced): told before they are planned.
++    virtual void prefill_from(int64_t pos) { (void) pos; }
++    /// Whether a chunk read beside the windows is paced by the step budget (model/beside.hpp). false: the rounds run as
++    /// soon as they are ready and the chunk is never held, the card's stream priorities sharing it between them.
++    virtual bool prefill_beside_paced() const { return true; }
++    /// Called on the serving thread at every turn of a beside read's loop, between rounds: a model whose chunk posts work
++    /// that must not run beside a window (state the windows also use) runs it here.
++    virtual void beside_service() {}
+     /// The fewest rows of a read beside running slots that goes in chunks between their rounds; a shorter read is one
+     /// part (it stalls the running slots about as long as a chunk and its windows would). 0: every read follows the grid.
+     virtual int64_t prefill_between_min_rows() const { return 0; }
+diff --git a/include/basalt/models/qwen4exp/decode/dflash2.hpp b/include/basalt/models/qwen4exp/decode/dflash2.hpp
+index bf4b83b8b..038fe3606 100644
+--- a/include/basalt/models/qwen4exp/decode/dflash2.hpp
++++ b/include/basalt/models/qwen4exp/decode/dflash2.hpp
+@@ -139,6 +139,8 @@ public:
+     /// drafter's own stream and returns once it has run.
+     bool commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err,
+                 const float* taps_override = nullptr);
++    /// Lane 1's commits on `s` from the next one (each returns once run); null: lane 1's own stream.
++    void set_prompt_stream(cudaStream_t s) { prompt_s_ = s; }
+     /// commit(0, sess, 0, n, ...) on the drafter's early stream once `after` has fired (a solo window's taps), and work
+     /// queued on `s` from now on waits for it.  The window's rejected rows land at positions the next draft's block
+     /// writes before it reads them (pos + kept onwards, fewer than a block), so a window's rows commit before the host
+@@ -266,6 +268,7 @@ private:
+     int kv_layers(const Lane& ln, int T) const;
+     void kv_project(Lane& ln, int T, int l0, int l1, cudaStream_t s) const;
+     cudaStream_t own_ = nullptr;   // lane 1's stream
++    cudaStream_t prompt_s_ = nullptr;   // set_prompt_stream
+     cudaStream_t early_ = nullptr;   // commit_after's
+     cudaEvent_t early_done_ = nullptr;
+     void* act_ = nullptr;
+diff --git a/include/basalt/models/qwen4exp/prefill/gemm.hpp b/include/basalt/models/qwen4exp/prefill/gemm.hpp
+index 54ea21d6f..11d3b4c4a 100644
+--- a/include/basalt/models/qwen4exp/prefill/gemm.hpp
++++ b/include/basalt/models/qwen4exp/prefill/gemm.hpp
+@@ -117,6 +117,8 @@ public:
+ 
+     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
+     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
++    /// The products' stream from now on; the caller has synchronized the old one.
++    void set_stream(void* stream);
+ 
+     uint16_t* scratch() const { return scratch_; }
+     int64_t scratch_elems() const { return scratch_elems_; }
+diff --git a/include/basalt/models/qwen4exp/prefill/prefill.hpp b/include/basalt/models/qwen4exp/prefill/prefill.hpp
+index c350f8a4b..bc325b37d 100644
+--- a/include/basalt/models/qwen4exp/prefill/prefill.hpp
++++ b/include/basalt/models/qwen4exp/prefill/prefill.hpp
+@@ -200,6 +200,13 @@ public:
+     /// them find the rows in memory.  Needs `from >= 2`; `to` is cut to what the cache holds.  Cleared by that run.
+     void set_ple_warm(const int64_t* tokens, int64_t run_pos0, int64_t from, int64_t to);
+ 
++    /// Off: a run warms no new product size on a thread (that thread allocates and frees, which waits for the whole
++    /// device), for runs beside other work on the card.
++    void set_warm(bool on) { warm_ = on; }
++    /// The stream the next runs and their products launch on, after the current one is synchronized; null: the stream
++    /// `init` was given.  For runs on a share of the card's SMs (core::green).
++    bool set_stream(void* stream, std::string& err);
++
+     const PrefillStats& stats() const { return stats_; }
+ 
+     /// Starts counting, per (layer, expert), the routed entries of the prompt rows this stage and the stages after it
+@@ -305,6 +312,7 @@ private:
+     Prefill* next_ = nullptr;
+     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
+     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
++    bool warm_ = true;                  ///< set_warm
+     bool rows_in_place_ = false;        ///< the next run's rows are in this stage's own buffers (continue_in_place)
+     bool keep_last_ = false;            ///< set_keep_last
+ 
+diff --git a/src/core/green_ctx.cpp b/src/core/green_ctx.cpp
+new file mode 100644
+index 000000000..d8dc9ba7d
+--- /dev/null
++++ b/src/core/green_ctx.cpp
+@@ -0,0 +1,98 @@
++// src/core/green_ctx.cpp - a green context of the current card, through the driver entry points the runtime finds.
++#include "basalt/core/green_ctx.hpp"
++
++#include <cuda.h>
++#include <cuda_runtime.h>
++#include <mutex>
++
++namespace basalt::core::green {
++
++#if CUDA_VERSION >= 13010   // the first toolkit whose CUdevSmResource names the split step
++namespace {
++struct Fns {
++    CUresult (CUDAAPI* device_get)(CUdevice*, int) = nullptr;
++    CUresult (CUDAAPI* get_resource)(CUdevice, CUdevResource*, CUdevResourceType) = nullptr;
++    CUresult (CUDAAPI* split)(CUdevResource*, unsigned*, const CUdevResource*, CUdevResource*, unsigned, unsigned) = nullptr;
++    CUresult (CUDAAPI* desc)(CUdevResourceDesc*, CUdevResource*, unsigned) = nullptr;
++    CUresult (CUDAAPI* create)(CUgreenCtx*, CUdevResourceDesc, CUdevice, unsigned) = nullptr;
++    CUresult (CUDAAPI* stream_create)(CUstream*, CUgreenCtx, unsigned, int) = nullptr;
++    bool ok = false;
++};
++
++template <class F> bool entry(const char* name, F& f) {
++    void* p = nullptr;
++    cudaDriverEntryPointQueryResult q{};
++    // the entry points of the headers built against, whose structs these calls take
++    const cudaError_t e = cudaGetDriverEntryPointByVersion(name, &p, CUDA_VERSION, cudaEnableDefault, &q);
++    if (e != cudaSuccess || q != cudaDriverEntryPointSuccess || p == nullptr) {
++        (void) cudaGetLastError();
++        return false;
++    }
++    f = reinterpret_cast<F>(p);
++    return true;
++}
++
++const Fns& fns() {
++    static const Fns v = [] {
++        Fns x;
++        x.ok = entry("cuDeviceGet", x.device_get) && entry("cuDeviceGetDevResource", x.get_resource) &&
++               entry("cuDevSmResourceSplitByCount", x.split) && entry("cuDevResourceGenerateDesc", x.desc) &&
++               entry("cuGreenCtxCreate", x.create) && entry("cuGreenCtxStreamCreate", x.stream_create);
++        return x;
++    }();
++    return v;
++}
++
++std::mutex g_mu;
++CUgreenCtx g_ctx = nullptr;
++int g_sms = 0, g_card = 0;
++}  // namespace
++
++bool init_half(std::string& why) {
++    std::lock_guard<std::mutex> lock(g_mu);
++    if (g_ctx != nullptr) return true;
++    const Fns& f = fns();
++    if (!f.ok) { why = "the driver has no green contexts"; return false; }
++    int dev = 0;
++    CUdevice d = 0;
++    CUdevResource all{}, part{}, rest{};
++    unsigned n = 1;
++    CUdevResourceDesc desc = nullptr;
++    if (cudaGetDevice(&dev) != cudaSuccess || f.device_get(&d, dev) != CUDA_SUCCESS ||
++        f.get_resource(d, &all, CU_DEV_RESOURCE_TYPE_SM) != CUDA_SUCCESS) {
++        why = "the card's SMs could not be read";
++        return false;
++    }
++    const int half = half_share((int) all.sm.smCount, (int) all.sm.smCoscheduledAlignment, (int) all.sm.minSmPartitionSize);
++    if (half <= 0) { why = "the card is too small to split"; return false; }
++    if (f.split(&part, &n, &all, &rest, 0, (unsigned) half) != CUDA_SUCCESS || n != 1 ||
++        f.desc(&desc, &part, 1) != CUDA_SUCCESS || f.create(&g_ctx, desc, d, CU_GREEN_CTX_DEFAULT_STREAM) != CUDA_SUCCESS) {
++        g_ctx = nullptr;
++        why = "the card could not be split at " + std::to_string(half) + " SMs";
++        return false;
++    }
++    g_sms = (int) part.sm.smCount;
++    g_card = (int) all.sm.smCount;
++    return true;
++}
++
++int sms() { return g_sms; }
++int card_sms() { return g_card; }
++
++void* stream() {
++    std::lock_guard<std::mutex> lock(g_mu);
++    CUstream s = nullptr;
++    if (g_ctx == nullptr || fns().stream_create(&s, g_ctx, CU_STREAM_NON_BLOCKING, 0) != CUDA_SUCCESS) return nullptr;
++    return (void*) s;
++}
++#else
++bool init_half(std::string& why) {
++    why = "built with a toolkit before CUDA 13.1";
++    return false;
++}
++int sms() { return 0; }
++int card_sms() { return 0; }
++void* stream() { return nullptr; }
++#endif
++
++}  // namespace basalt::core::green
+diff --git a/src/model/batch_check.cpp b/src/model/batch_check.cpp
+index 8ffe019aa..4e9374f82 100644
+--- a/src/model/batch_check.cpp
++++ b/src/model/batch_check.cpp
+@@ -363,6 +363,8 @@ Result check_mixed(ModelSession* const* ss, int n, const std::vector<int32_t>& p
+     std::vector<int32_t> lp;
+     while ((int) lp.size() < 2 * chunk + chunk / 2 + 3) lp.insert(lp.end(), prompt.begin(), prompt.end());
+     lp.resize((size_t) (2 * chunk + chunk / 2 + 3));
++    // its cells backed before the read, as an admission backs a prompt's (a model's prefill_chunk need not grow them)
++    if (Result r = ss[0]->kv_back((int64_t) lp.size() + 256); !r.ok()) return r;
+     const auto read_long = [&](ModelSession* s, const std::function<void()>& beside) -> Result {
+         Result res;
+         std::atomic<bool> done{false};
+@@ -382,6 +384,7 @@ Result check_mixed(ModelSession* const* ss, int n, const std::vector<int32_t>& p
+             done.store(true);
+         });
+         while (!done.load()) {
++            if (beside) s->beside_service();   // the work the chunk posts to the serving thread, as read_beside runs it
+             if (beside) beside();
+             else std::this_thread::sleep_for(std::chrono::microseconds(200));
+         }
+@@ -401,25 +404,34 @@ Result check_mixed(ModelSession* const* ss, int n, const std::vector<int32_t>& p
+     if (Result r = read_long(ss[0], nullptr); !r.ok()) return r;
+     Win alone;
+     if (Result r = first_window(ss[0], alone); !r.ok()) return r;
++    // the other sessions, primed with their prompts (again for the reference pass)
+     std::vector<std::vector<int32_t>> seq((size_t) n);
+-    for (int i = 1; i < n; ++i) {
+-        std::vector<int32_t>& s = seq[(size_t) i];
+-        s.assign(prompt.begin() + (ptrdiff_t) i * skip, prompt.end());
+-        PrefillRequest p;
+-        p.tokens = s.data();
+-        p.n_tokens = (int) s.size() - 1;
+-        p.total_tokens = p.n_tokens;
+-        if (Result r = ss[i]->prefill_chunk(p); !r.ok()) return r;
+-        ss[i]->end_prompt();
+-    }
++    const auto prime = [&]() -> Result {
++        for (int i = 1; i < n; ++i) {
++            std::vector<int32_t>& s = seq[(size_t) i];
++            s.assign(prompt.begin() + (ptrdiff_t) i * skip, prompt.end());
++            PrefillRequest p;
++            p.tokens = s.data();
++            p.n_tokens = (int) s.size() - 1;
++            p.total_tokens = p.n_tokens;
++            if (Result r = ss[i]->prefill_chunk(p); !r.ok()) return r;
++            ss[i]->end_prompt();
++        }
++        return {};
++    };
++    if (Result r = prime(); !r.ok()) return r;
+     const auto same = [&](const Win& a, const Win& b) {
+         return a.picks == b.picks && std::memcmp(a.logits.data(), b.logits.data(), a.logits.size() * sizeof(float)) == 0;
+     };
++    // a round: the other sessions' batch window, each keeping its first pick, as the serving rounds keep theirs. The rounds'
++    // windows are recorded beside the read, then again from the same start with no read (the reference). A lone window left
++    // unkept is not a step the serving loop takes: a model's lone window may commit its rows at once.
+     Result failed;
+-    int round = 0, beside_rounds = 0;
+-    const auto rounds = [&] {   // the other sessions' windows alone, then batched, then each keeps its first pick
++    int round = 0;
++    std::vector<std::vector<Win>> got, ref;
++    const auto run_round = [&](std::vector<std::vector<Win>>& into) {
+         if (!failed.ok()) return;
+-        std::vector<Win> solo, batch;
++        std::vector<Win> batch;
+         std::vector<DecodeRequest> reqs;
+         std::vector<ModelSession*> peers;
+         int sum = 0;
+@@ -434,10 +446,6 @@ Result check_mixed(ModelSession* const* ss, int n, const std::vector<int32_t>& p
+             w.picks.assign((size_t) rows, -1);
+             w.logits.assign((size_t) rows * (size_t) n_vocab, 0.f);
+             batch.push_back(w);
+-            solo.push_back(w);
+-            DecodeRequest r = solo.back().req();
+-            r.pos = (int64_t) s.size() - 1;
+-            if (Result e = ss[i]->decode_window(r); !e.ok()) { failed = e; return; }
+             peers.push_back(ss[i]);
+         }
+         for (size_t k = 0; k < peers.size(); ++k) {
+@@ -448,30 +456,35 @@ Result check_mixed(ModelSession* const* ss, int n, const std::vector<int32_t>& p
+         if (Result e = peers[0]->decode_batch(peers.data(), reqs.data(), (int) peers.size()); !e.ok()) { failed = e; return; }
+         const std::vector<int> ones(peers.size(), 1);
+         if (Result e = peers[0]->decode_kept(peers.data(), ones.data(), (int) peers.size()); !e.ok()) { failed = e; return; }
+-        int bad = 0;
+-        for (size_t k = 0; k < peers.size(); ++k) {
+-            ++out.compared;
+-            if (!same(solo[k], batch[k])) {
+-                ++bad;
+-                ++out.differ;
+-            }
+-            seq[k + 1].push_back(solo[k].picks[0]);
+-        }
+-        if (bad) out.report += "mixed round " + std::to_string(round) + ": " + std::to_string(bad) + " windows DIFFER\n";
++        for (size_t k = 0; k < peers.size(); ++k) seq[k + 1].push_back(batch[k].picks[0]);
++        into.push_back(std::move(batch));
+         ++round;
+-        ++beside_rounds;
+     };
+-    if (Result r = read_long(ss[0], rounds); !r.ok()) return r;
++    if (Result r = read_long(ss[0], [&] { run_round(got); }); !r.ok()) return r;
+     if (!failed.ok()) return failed;
++    const int beside_rounds = (int) got.size();
++    if (beside_rounds == 0) return {Status::Error, "the mixed-step check ran no round beside the prompt read"};
+     Win mixed;
+     if (Result r = first_window(ss[0], mixed); !r.ok()) return r;
+     ++out.compared;
+     const bool ok = same(alone, mixed);
+     if (!ok) ++out.differ;
++    if (Result r = prime(); !r.ok()) return r;   // the reference: the same rounds from the same start, no read beside them
++    round = 0;
++    while ((int) ref.size() < beside_rounds && failed.ok()) run_round(ref);
++    if (!failed.ok()) return failed;
++    for (int q = 0; q < beside_rounds; ++q) {
++        int bad = 0;
++        for (size_t k = 0; k < got[(size_t) q].size(); ++k) {
++            ++out.compared;
++            if (k >= ref[(size_t) q].size() || !same(got[(size_t) q][k], ref[(size_t) q][k])) ++bad;
++        }
++        out.differ += bad;
++        if (bad) out.report += "mixed round " + std::to_string(q) + ": " + std::to_string(bad) + " windows DIFFER from the round without the read\n";
++    }
+     out.report += "mixed: a prompt of " + std::to_string(lp.size()) + " tokens read beside " + std::to_string(beside_rounds) +
+                   " rounds of " + std::to_string(n - 1) + " sessions; its first window " + (ok ? "identical" : "DIFFERS") +
+                   " to the read alone\n";
+-    if (beside_rounds == 0) return {Status::Error, "the mixed-step check ran no round beside the prompt read"};
+     return {};
+ }
+ 
+diff --git a/src/models/qwen4exp/adapter.cpp b/src/models/qwen4exp/adapter.cpp
+index 8b11e73c4..8f21a4392 100644
+--- a/src/models/qwen4exp/adapter.cpp
++++ b/src/models/qwen4exp/adapter.cpp
+@@ -62,8 +62,9 @@ public:
+                              o.max_context > core::kElasticKvBaseBatch;
+         return elastic;
+     }
+-    // the prompt path lends the expert cache's tail and the CPU pool, which the windows use: a read owns the card
+-    bool reads_beside(const program::CommonOptions&) const override { return false; }
++    // on one card a read goes beside the windows while every expert is on the card (Engine::read_beside_ok); else the prompt
++    // path lends the expert cache's tail and the CPU pool, which the windows use, and reads between them
++    bool reads_beside(const program::CommonOptions& o) const override { return o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }
+     // the prompt path's Gemm handles (prefill/gemm.cu) and the image encoder's set their workspace after their stream
+     bool blas_own_workspaces() const override { return true; }
+ #ifdef BASALT_QWEN4EXP_HAS_KERNEL_STACK
+diff --git a/src/models/qwen4exp/decode/dflash2.cpp b/src/models/qwen4exp/decode/dflash2.cpp
+index 5b6dec3e4..a340a4070 100644
+--- a/src/models/qwen4exp/decode/dflash2.cpp
++++ b/src/models/qwen4exp/decode/dflash2.cpp
+@@ -248,7 +248,7 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
+     }
+     { std::lock_guard<std::mutex> guard(from_mu_); from_[(size_t) sess] = std::min(from_[(size_t) sess], pos); }
+     Lane& ln = lane_[lane];
+-    if (lane == 1) s = own_;
++    if (lane == 1) s = prompt_s_ != nullptr ? prompt_s_ : own_;
+     const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
+     // the staging is a ring: lane 0's stream is synced each round (take), lane 1's commits return once run, and the rows
+     // committed between two syncs are far fewer than the ring holds
+diff --git a/src/models/qwen4exp/decode/kv_arena.cpp b/src/models/qwen4exp/decode/kv_arena.cpp
+index d0ad0de8e..38d83ed74 100644
+--- a/src/models/qwen4exp/decode/kv_arena.cpp
++++ b/src/models/qwen4exp/decode/kv_arena.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include <algorithm>
+ #include <cstdint>
++#include <mutex>
+ #include <utility>
+ 
+ namespace basalt::core {
+@@ -18,6 +19,24 @@ std::vector<KvReservoir*>& card_reservoirs() {
+     static std::vector<KvReservoir*> by_device;
+     return by_device;
+ }
++
++// the current card's stream for zeroing new pages (made at the first map, while nothing runs; kept for the process)
++cudaStream_t zero_stream() {
++    constexpr int kCards = 16;
++    static std::mutex mu;
++    static cudaStream_t streams[kCards] = {};
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kCards) {
++        (void) cudaGetLastError();
++        return nullptr;
++    }
++    const std::lock_guard<std::mutex> lk(mu);
++    if (streams[dev] == nullptr && cudaStreamCreateWithFlags(&streams[dev], cudaStreamNonBlocking) != cudaSuccess) {
++        (void) cudaGetLastError();
++        streams[dev] = nullptr;
++    }
++    return streams[dev];
++}
+ }  // namespace
+ 
+ void KvArena::set_card_reservoir(int device, KvReservoir* reservoir) {
+@@ -165,6 +184,9 @@ uint64_t KvArena::grow_bytes(int64_t cells) const {
+ }
+ 
+ bool KvArena::map(int64_t cells, std::string& err) {
++    // new pages are zeroed on a stream of their own and only that is waited for: a wait for the whole device (or the legacy
++    // stream) would wait for the queued layers of a prompt read beside the windows too
++    const cudaStream_t zs = zero_stream();
+     bool any = false;
+     for (Array& a : arrays_) {
+         const uint64_t want = need(a, cells);
+@@ -177,7 +199,7 @@ bool KvArena::map(int64_t cells, std::string& err) {
+             uint8_t* const base = a.range->data();
+             // the range backs [at, end) and zeroes it (a flat range is backed already: it is zeroed here)
+             std::string why;
+-            if (!flat_ && !a.range->ensure(end, 0, why, nullptr, reservoir_)) {
++            if (!flat_ && !a.range->ensure(end, 0, why, zs, reservoir_)) {
+                 (void) cudaGetLastError();
+                 recount();
+                 if (!a.range->out_of_memory()) {
+@@ -192,7 +214,10 @@ bool KvArena::map(int64_t cells, std::string& err) {
+             }
+             a.extents.push_back({at, end - at});
+             const uint64_t have = at < a.contents.size() ? std::min<uint64_t>(end - at, a.contents.size() - at) : 0;
+-            if ((flat_ && cudaMemset(base + at, 0, (size_t) (end - at)) != cudaSuccess) ||
++            const cudaError_t z = !flat_ ? cudaSuccess
++                                : zs != nullptr ? cudaMemsetAsync(base + at, 0, (size_t) (end - at), zs)
++                                                : cudaMemset(base + at, 0, (size_t) (end - at));
++            if (z != cudaSuccess || (flat_ && have > 0 && zs != nullptr && cudaStreamSynchronize(zs) != cudaSuccess) ||
+                 (have > 0 && basalt::core::device_copy(base + at, a.contents.data() + at, (size_t) have, cudaMemcpyHostToDevice) != cudaSuccess)) {
+                 recount();
+                 err = std::string("zeroing new KV pages failed: ") + cudaGetErrorString(cudaGetLastError());
+@@ -203,7 +228,7 @@ bool KvArena::map(int64_t cells, std::string& err) {
+     }
+     recount();
+     // the zeroing is ordered before work on any stream that follows
+-    if (any && cudaDeviceSynchronize() != cudaSuccess) {
++    if (any && (zs != nullptr ? cudaStreamSynchronize(zs) : cudaDeviceSynchronize()) != cudaSuccess) {
+         err = std::string("zeroing new KV pages failed: ") + cudaGetErrorString(cudaGetLastError());
+         return false;
+     }
+diff --git a/src/models/qwen4exp/prefill/gemm.cu b/src/models/qwen4exp/prefill/gemm.cu
+index b03f7b2c6..5777e2376 100644
+--- a/src/models/qwen4exp/prefill/gemm.cu
++++ b/src/models/qwen4exp/prefill/gemm.cu
+@@ -501,6 +501,12 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
+     cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes);
+ }
+ 
++void Gemm::set_stream(void* stream) {
++    stream_ = stream;
++    note(cublasSetStream((cublasHandle_t) handle_, (cudaStream_t) stream), "cublasSetStream");
++    note(cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes_), "cublasSetWorkspace");   // (reset by the call above)
++}
++
+ bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
+     // every failure names the call and the real status, so "no VRAM" can be told from a broken install
+     int dev = 0;
+diff --git a/src/models/qwen4exp/prefill/layout.cpp b/src/models/qwen4exp/prefill/layout.cpp
+index 461761e79..345c9109e 100644
+--- a/src/models/qwen4exp/prefill/layout.cpp
++++ b/src/models/qwen4exp/prefill/layout.cpp
+@@ -583,6 +583,19 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
+ 
+ int64_t Prefill::chunk() const { return impl_->T; }
+ 
++bool Prefill::set_stream(void* stream, std::string& err) {
++    Impl& m = *impl_;
++    const cudaStream_t to = stream != nullptr ? (cudaStream_t) stream : m.cs_home;
++    if (to == m.cs) return true;
++    if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
++        err = "prefill: set_stream: the stream failed";
++        return false;
++    }
++    m.cs = to;
++    m.gemm.set_stream(to);
++    return true;
++}
++
+ void Prefill::set_pinned_share(double share) { g_pinned_share = share; }
+ float* Prefill::Impl::mixed32(int64_t T, void* stream) {
+     if (!mixed32_ok) {
+diff --git a/src/models/qwen4exp/prefill/lifecycle.cpp b/src/models/qwen4exp/prefill/lifecycle.cpp
+index 6907c7381..24a532b89 100644
+--- a/src/models/qwen4exp/prefill/lifecycle.cpp
++++ b/src/models/qwen4exp/prefill/lifecycle.cpp
+@@ -95,7 +95,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
+     detail::sync_dims(g);
+     Impl& m = *impl_;
+     m.wt = &wt; m.g = &g; m.ss = &ss; m.src = src; m.cache = cache; m.host_res = host_res;
+-    m.T = chunk; m.cs = (cudaStream_t) stream; m.stats = &stats_;
++    m.T = chunk; m.cs = m.cs_home = (cudaStream_t) stream; m.stats = &stats_;
+     if (g.n_embd != N || g.hc != HC || g.hc_lr != LR || (!g.dense() && g.n_expert < 1) || ss.k != K) {
+         err = "prefill: geometry differs from the artifact's"; return false;
+     }
+diff --git a/src/models/qwen4exp/prefill/run.cpp b/src/models/qwen4exp/prefill/run.cpp
+index ff72531c5..2ba5eb42a 100644
+--- a/src/models/qwen4exp/prefill/run.cpp
++++ b/src/models/qwen4exp/prefill/run.cpp
+@@ -79,8 +79,8 @@ bool Prefill::Run::execute() {
+     // depend only on the tokens (the two before a position name its n-grams), so this is the same data.
+     // cuBLAS's PLE products load a kernel on their first launch at a new row count: the sub-batch sizes this prompt reaches
+     // that the start did not warm (a chunk's short last sub-batch) are warmed here, on this thread: a warm-up running
+-    // beside the prompt path's own launches can stall the driver's submission path
+-    if (ple_batch) {
++    // beside the prompt path's own launches can stall the driver's submission path; none during a beside read
++    if (ple_batch && owner.warm_) {
+         const int64_t hd = basalt::kernels::ple_hc_dim();
+         const int64_t sb_max = (int64_t) (m.region_bytes / ((uint64_t) (3 * hd + N + 4) * 4 + (uint64_t) N * 2 + 4096));
+         for (int64_t c0 = 0; c0 < n; c0 += chunk_len(c0)) {
+diff --git a/src/models/qwen4exp/prefill/state.hpp b/src/models/qwen4exp/prefill/state.hpp
+index ca1136e33..53372b2a0 100644
+--- a/src/models/qwen4exp/prefill/state.hpp
++++ b/src/models/qwen4exp/prefill/state.hpp
+@@ -44,6 +44,7 @@ struct Prefill::Impl {
+     int64_t hist_n = 0, hist_tokens = 0;
+     bool hist_on = false;
+     cudaStream_t cs = nullptr, copy = nullptr, history_copy = nullptr;
++    cudaStream_t cs_home = nullptr;          // the stream init was given (set_stream)
+     cudaEvent_t stage_available = nullptr, stage_append_done = nullptr, history_done = nullptr;
+     bool history_busy = false;
+     double link_gbps = 0.0;                           // host-to-device rate (GB/s) from startup plan or device_rates
+diff --git a/src/models/qwen4exp/serve/beside_mail.hpp b/src/models/qwen4exp/serve/beside_mail.hpp
+new file mode 100644
+index 000000000..9e7856597
+--- /dev/null
++++ b/src/models/qwen4exp/serve/beside_mail.hpp
+@@ -0,0 +1,76 @@
++// src/models/qwen4exp/serve/beside_mail.hpp - a prompt chunk read beside the windows: its worker thread runs only the
++// prompt path's layers; the work that touches state the windows also use (the slot's view, the solo binding, the drafters'
++// prompt lane, the read's loan) is posted here and runs on the serving thread between two rounds (beside_service).
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <functional>
++#include <mutex>
++#include <thread>
++
++namespace basalt::models::qwen4exp::serve {
++
++class BesideMail {
++public:
++    /// The calling thread is a chunk's worker from now on: run() posts its work until leave().
++    void enter() {
++        std::lock_guard<std::mutex> g(mu_);
++        worker_ = std::this_thread::get_id();
++        on_.store(true, std::memory_order_release);
++    }
++    void leave() {
++        std::lock_guard<std::mutex> g(mu_);
++        on_.store(false, std::memory_order_release);
++        worker_ = std::thread::id{};
++    }
++    /// A chunk reads beside the windows now (between enter and leave).
++    bool on() const { return on_.load(std::memory_order_acquire); }
++    /// `fn` on the serving thread: posted and waited for when called on the worker, else run at once.
++    void run(const std::function<void()>& fn) {
++        std::unique_lock<std::mutex> lk(mu_);
++        if (!on_.load(std::memory_order_relaxed) || std::this_thread::get_id() != worker_) {
++            lk.unlock();
++            fn();
++            return;
++        }
++        job_ = &fn;
++        done_ = false;
++        cv_.wait(lk, [&] { return done_; });
++    }
++    /// The serving thread: runs the posted work, if any.
++    void service() {
++        const std::function<void()>* job = nullptr;
++        {
++            std::lock_guard<std::mutex> g(mu_);
++            job = done_ ? nullptr : job_;
++        }
++        if (job == nullptr) return;
++        (*job)();
++        {
++            std::lock_guard<std::mutex> g(mu_);
++            job_ = nullptr;
++            done_ = true;
++        }
++        cv_.notify_all();
++    }
++    /// The serving thread waits until the worker leaves the prompt path's layers (`busy` false), running its posted work
++    /// meanwhile: what moves an expert or the cache's extent waits for it.
++    void drain(const std::atomic<bool>& busy) {
++        while (busy.load(std::memory_order_acquire)) {
++            service();
++            std::this_thread::sleep_for(std::chrono::microseconds(50));
++        }
++    }
++
++private:
++    std::mutex mu_;
++    std::condition_variable cv_;
++    std::atomic<bool> on_{false};
++    std::thread::id worker_{};
++    const std::function<void()>* job_ = nullptr;
++    bool done_ = true;
++};
++
++}  // namespace basalt::models::qwen4exp::serve
+diff --git a/src/models/qwen4exp/serve/engine.hpp b/src/models/qwen4exp/serve/engine.hpp
+index 1e0cafad0..789a2ff9b 100644
+--- a/src/models/qwen4exp/serve/engine.hpp
++++ b/src/models/qwen4exp/serve/engine.hpp
+@@ -10,6 +10,7 @@
+ #include "loan_moves.hpp"
+ #include "pipe_gate.hpp"
+ #include "reading_claims.hpp"
++#include "beside_mail.hpp"
+ #include "tier_rank.hpp"
+ #include "basalt/models/qwen4exp/options.hpp"
+ #include "basalt/program/community_row.hpp"
+@@ -791,6 +792,23 @@ private:
+     std::string info_words();
+     std::vector<int64_t> read_ids_{};   ///< the prompt being read (the PLE warm-up thread reads it)
+     ReadingClaims reading_claims{};    ///< the slots whose prompt read is open: a read claims its slot, the serving round reclaims the kept regions only when none is open
++    // ---- a prompt chunk read beside the windows
++    BesideMail mail_{};                  ///< the chunk's work that runs on the serving thread (beside_mail.hpp)
++    std::atomic<bool> beside_busy_{false};   ///< the chunk's worker runs the prompt path's layers
++    std::string beside_why_ = "unset";    ///< why the last chunk read between rounds ("" beside them): logged when it changes
++    void* read_share_ = nullptr;          ///< the stream such a chunk runs on, on a share of the card's SMs; null: the prompt path's own
++    /// Whether this start can read beside windows at all: several slots, the model on one card.
++    bool beside_card() const;
++    /// Splits off the share, once at the start. Without one a chunk runs on the whole card.
++    void split_read_share();
++    /// Whether a chunk of a read beside running slots may read beside their windows: one card, every expert of every layer
++    /// in its slot on the card now, the K/V on the card, no expert move in flight, the read's buffers in free memory of its own, no MTP drafter
++    /// and no picture in the part of the slot the read keeps. Else `why` names the first condition that failed.
++    /// b: the reading slot (-1: none in hand), reading from `from` (its pictures at or past it are dropped)
++    bool read_beside_ok(std::string& why, int b = -1, int64_t from = INT64_MAX);
++    /// A chunk read beside the windows (session.cpp's prefill_chunk with `r.beside`, on the worker): only the prompt
++    /// path's layers run on this thread. 0: read; else an error in `e`.
++    int64_t slot_read_beside(int b, const basalt::model::PrefillRequest& r, bool first_part, std::string& e);
+     std::string vram_line_;            ///< the last VRAM, SLEEP or WAKE reply line, for the session to write once
+     bool regrow_due_ = false;          ///< the cells gave room back that the expert cache has not mapped again
+     // Retry a single card's incomplete cache regrow periodically while evicted experts wait for slots.
+diff --git a/src/models/qwen4exp/serve/kv.cpp b/src/models/qwen4exp/serve/kv.cpp
+index 414a82af9..3df3eaa30 100644
+--- a/src/models/qwen4exp/serve/kv.cpp
++++ b/src/models/qwen4exp/serve/kv.cpp
+@@ -570,6 +570,13 @@ bool Engine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string& e
+ }
+ 
+ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink, int64_t min_cells) {
++    // a chunk read beside the windows reads every expert where it lies: the cells come out of free memory, else the cache
++    // shrinks only once the chunk's layers are done
++    if (shrink && mail_.on()) {
++        if (kv_fit_side(sd, s, cells, e, false, min_cells)) return true;
++        if (!e.empty()) return false;
++        mail_.drain(beside_busy_);
++    }
+     basalt::core::ExpertCache& xc = *sd.cache;
+     kv_short = false;
+     if (kv_floor <= 0) return true;
+diff --git a/src/models/qwen4exp/serve/prompt_read.cpp b/src/models/qwen4exp/serve/prompt_read.cpp
+index e6d668e99..1355526ee 100644
+--- a/src/models/qwen4exp/serve/prompt_read.cpp
++++ b/src/models/qwen4exp/serve/prompt_read.cpp
+@@ -620,9 +620,22 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
+         basalt::core::progress_beat();
+         return true;
+     };
+-    head.on_chunk = on_chunk;
+-    const SplitPlan split = split_plan(a0, b0, rt_.read_no_split_ ? "the read has pictures or the slot's own position table" : nullptr);
+-    bool ok = lend(b0 - a0, e, split.chunk, split.head);
++    // beside the windows the drafters' prompt lane and the progress run on the serving thread, after the chunk's stream
++    if (rt_.mail_.on()) {
++        head.on_chunk = [this, &on_chunk](const float* R_rows, int64_t T, int64_t p0, std::string& ce) {
++            bool ok = false;
++            rt_.mail_.run([&] { ok = on_chunk(R_rows, T, p0, ce); });
++            return ok;
++        };
++    } else {
++        head.on_chunk = on_chunk;
++    }
++    SplitPlan split;
++    bool ok = false;
++    rt_.mail_.run([&] {   // the loan, or the region of its own, is laid out on the serving thread
++        split = split_plan(a0, b0, rt_.read_no_split_ ? "the read has pictures or the slot's own position table" : nullptr);
++        ok = lend(b0 - a0, e, split.chunk, split.head);
++    });
+     bool ran = true;
+     if (ok) {
+         if (split.chunk > 0) ok = read_split(a0, b0, split, ran, e);
+@@ -696,6 +709,21 @@ bool PromptRead::read_part(int64_t a0, int64_t b0, std::string& e) {
+             },
+             e);
+     }
++    if (rt_.mail_.on()) {
++        // beside the windows: the layers run on this thread over buffers of the read's own, with no CPU pool (the windows'
++        // own). A read that had to lend cache slots runs on the serving thread instead, the windows waiting for it.
++        bool lent = false;
++        for (const PfPart& p : rt_.pf_parts) lent = lent || !p.lent.empty();
++        if (lent) {
++            bool ok = false;
++            rt_.mail_.run([&] { ok = rt_.sp.run(ids + a0, b0 - a0, a0, e); });
++            return ok;
++        }
++        rt_.beside_busy_.store(true, std::memory_order_release);
++        const bool ok = rt_.sp.run(ids + a0, b0 - a0, a0, e);
++        rt_.beside_busy_.store(false, std::memory_order_release);
++        return ok;
++    }
+     // no window runs meanwhile, so the CPU pool is free: it takes its share of the streamed experts
+     const bool lend_pool = !rt_.multi_gpu && !rt_.o.no_pool;
+     if (lend_pool) { rt_.sp.set_cpu_pool(&rt_.pool); rt_.sp.set_cpu_share(rt_.o.prefill_cpu_share); }
+diff --git a/src/models/qwen4exp/serve/serve.cpp b/src/models/qwen4exp/serve/serve.cpp
+index 554fe0033..39fa07cd1 100644
+--- a/src/models/qwen4exp/serve/serve.cpp
++++ b/src/models/qwen4exp/serve/serve.cpp
+@@ -416,7 +416,19 @@ int Engine::batch_check(basalt::model::Started& started) {
+         return 1;
+     }
+     std::printf("%s", bc.summary().c_str());
+-    return bc.failed() ? 1 : 0;
++    if (bc.failed()) return 1;
++    // a prompt read beside decode windows: neither changes the other's bits
++    if (ss.size() < 3 || ss[0]->prefill_window_rows() <= 0 || ss[0]->prefill_beside_rows() > ss[0]->prefill_window_rows()) return 0;
++    basalt::model::BatchCheck mc;
++    r = basalt::model::check_mixed(ss.data(), (int) ss.size(), prompt, n_vocab, mc);
++    if (std::string ce; r.ok() && !commit_settle(ce)) r = {basalt::model::Status::Error, ce};
++    std::printf("%s", mc.report.c_str());
++    if (!r.ok()) {
++        basalt::log::error("basalt batch", "%s", r.message.c_str());
++        return 1;
++    }
++    std::printf("mixed-step check: %d windows compared, %d differ: %s\n", mc.compared, mc.differ, mc.differ ? "FAILED" : "PASSED");
++    return mc.differ ? 1 : 0;
+ }
+ 
+ }  // namespace basalt::models::qwen4exp::serve
+diff --git a/src/models/qwen4exp/serve/session.cpp b/src/models/qwen4exp/serve/session.cpp
+index f33734f27..8d2410c33 100644
+--- a/src/models/qwen4exp/serve/session.cpp
++++ b/src/models/qwen4exp/serve/session.cpp
+@@ -1,5 +1,6 @@
+ // src/models/qwen4exp/serve/session.cpp - a slot as a session of the shared engine: its windows on the verifier, its kept
+ // rows committed at once, its drafts from the drafter's store of the slot, its cells, state and prompt reads.
++#include "basalt/models/qwen4exp/prefill/prefill.hpp"
+ #include "basalt/core/diag.hpp"
+ #include "basalt/log.hpp"
+ #include "basalt/models/qwen4exp/shared_names.hpp"
+@@ -864,11 +865,37 @@ int Session::prefill_alone_rows() const {
+     return kAloneRows;
+ }
+ 
++int Session::prefill_beside_rows() const {
++    std::string why;
++    return e_.read_beside_ok(why, b_, read_from_) ? 1 : std::numeric_limits<int>::max();
++}
++
++// A chunk under kBesideMinRows runs the experts on another path, with other rounding: a read split beside the windows holds none.
++int Session::prefill_running_min_rows() const {
++    static_assert(kBesideMinRows >= basalt::prefill::Prefill::kStreamAllMinDefault && 2 * kBesideMinRows < kBetweenRows);
++    std::string why;
++    return e_.read_beside_ok(why, b_, read_from_) ? kBesideMinRows : 0;
++}
++
++// A read that goes whole stops the windows for all of it: beside them, only a short one does.
++int64_t Session::prefill_between_min_rows() const {
++    std::string why;
++    if (e_.read_beside_ok(why, b_, read_from_)) return kBesideOnePartRows;
++    const int w = prefill_window_rows();
++    return 2 * (int64_t) (w > 0 ? w : kBetweenRows);
++}
++
+ // Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are
+ // lent from the expert cache for the part and stay lent until end_prompt, while the read goes on in more parts.
+ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
+     clear_drawn();
+     std::string err;
++    if (r.beside) {   // on the read's worker beside the windows (Engine::slot_read_beside)
++        const bool first = !reading_;
++        reading_ = true;
++        if (e_.slot_read_beside(b_, r, first, err) == 0) return {};
++        return {Status::Error, err};
++    }
+     // any read that is not beside a round settles the last window's commit first: on a layer split the later stages commit at
+     // the settle, and a commit that lands after a read writes the old window into the slot's state (at position 0 it zeroes it)
+     if (!r.beside && !e_.commit_settle(err)) return {Status::Error, err};
+@@ -893,6 +920,7 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
+ }
+ 
+ void Session::end_prompt() {
++    read_from_ = INT64_MAX;
+     if (!reading_) return;
+     reading_ = false;
+     std::string err;
+diff --git a/src/models/qwen4exp/serve/session.hpp b/src/models/qwen4exp/serve/session.hpp
+index 218e8e002..a05a6faa1 100644
+--- a/src/models/qwen4exp/serve/session.hpp
++++ b/src/models/qwen4exp/serve/session.hpp
+@@ -14,6 +14,8 @@ public:
+     static constexpr int kBetweenRowsPeer = 4096;   ///< with a peer card (= Engine::kBesideChunkFloor)
+     static constexpr int kAloneRows = 65536;    ///< a read's part while none does (prefill_alone_rows)
+     static constexpr int kAloneMinRows = 16384; ///< the fewest rows of such a part (prefill_alone_min_rows)
++    static constexpr int kBesideMinRows = 2048;   ///< beside the windows, the fewest rows of a longer read's chunk
++    static constexpr int kBesideOnePartRows = 1024;   ///< beside the windows, a read shorter than this goes whole
+     Session(Engine& e, int b);
+     ~Session() override;
+     Session(const Session&) = delete;
+@@ -29,11 +31,13 @@ public:
+     int prefill_alone_rows() const override;
+     // a short part's chunks run the experts below the streamed chunk's size, on another path with other bits
+     int prefill_alone_min_rows() const override { return kAloneMinRows; }
+-    int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }   // between rounds, never beside
+-    int64_t prefill_between_min_rows() const override {
+-        const int w = prefill_window_rows();
+-        return 2 * (int64_t) (w > 0 ? w : kBetweenRows);
+-    }
++    int prefill_running_min_rows() const override;
++    /// Beside the rounds while Engine::read_beside_ok holds (checked at every chunk), else between them.
++    int prefill_beside_rows() const override;
++    void prefill_from(int64_t pos) override { read_from_ = pos; }
++    bool prefill_beside_paced() const override { return false; }
++    void beside_service() override { e_.mail_.service(); }
++    int64_t prefill_between_min_rows() const override;
+     bool prefill_mixed_images() const override { return !e_.mrope_host.empty(); }
+     int prefill_mixed_chunk_rows() const override { return (int) std::max<int64_t>(e_.o.prefill_chunk, 0); }
+     basalt::model::Result prepare() override;
+@@ -167,6 +171,7 @@ private:
+         sp.logit_bias = draws_.bias();
+         return sp;
+     }
++    int64_t read_from_ = INT64_MAX;   ///< prefill_from (a picture before it keeps the read between the windows)
+     // its segment of the last window: first row, rows, position, whether the drafts were its drafter's, the rows kept
+     int r0_ = 0, rows_ = 0, kept_ = 0;
+     int64_t pos0_ = 0;
+diff --git a/src/models/qwen4exp/serve/slots.cpp b/src/models/qwen4exp/serve/slots.cpp
+index 57a139142..5901d50c4 100644
+--- a/src/models/qwen4exp/serve/slots.cpp
++++ b/src/models/qwen4exp/serve/slots.cpp
+@@ -2,11 +2,13 @@
+ // and the facts the shared server reports.
+ #include "admission.hpp"
+ #include "basalt/core/device_copy.hpp"
++#include "basalt/core/green_ctx.hpp"
+ #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
+ #include "basalt/models/qwen4exp/serve/kv_line.hpp"
+ #include "basalt/models/qwen4exp/shared_names.hpp"
+ #include "basalt/program/image_loan.hpp"
+ #include "pool_floor_room.hpp"
++#include "prompt_read.hpp"
+ #include "regrow_refill.hpp"
+ #include "session.hpp"
+ 
+@@ -778,4 +780,114 @@ void Engine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
+     }
+ }
+ 
++bool Engine::beside_card() const {
++    return o.batch > 1 && !multi_gpu && !tp.active && stages.empty() && !turns && !peer.valid() && xpeers.empty();
++}
++
++void Engine::split_read_share() {
++    if (!beside_card() || mtp_on) return;
++    std::string why;
++    if (basalt::core::green::init_half(why)) read_share_ = basalt::core::green::stream();
++    if (read_share_ != nullptr)
++        basalt::log::info("basalt serve", "a prompt read beside the running slots runs on %d of the card's %d SMs",
++                          basalt::core::green::sms(), basalt::core::green::card_sms());
++    else
++        basalt::log::info("basalt serve", "a prompt read beside the running slots runs on the whole card (%s)",
++                          why.empty() ? "no stream on a share of it" : why.c_str());
++}
++
++bool Engine::read_beside_ok(std::string& why, int b, int64_t from) {
++    why.clear();
++    if (!beside_card())
++        why = "the model is not on one card";
++    else if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) why = "the K/V is in host memory";
++    else if (mtp_on) why = "the MTP drafter";
++    // a slot that keeps pictures reads through its own table rows (slot_read): one with none reads the identity rows as without vision
++    else if (!mrope_host.empty() && (b < 0 || vis_slot[(size_t) b].range != 0 ||
++                                     std::any_of(vis_slot[(size_t) b].imgs.begin(), vis_slot[(size_t) b].imgs.end(),
++                                                 [&](const VisImg& im) { return im.start < from; })))
++        why = "the slot's pictures";
++    else if (!side_all_resident(kv_side(0))) why = "experts not all on the card";
++    else if (!experts_home(host_res, 0, g.n_layers * g.n_expert)) why = "an expert is off its slot";
++    else if (!pending.empty() || !xq.empty() || ba_job || loan_return_.state.active() || loan_return_.residency_pending)
++        why = "experts moving";
++    else if (read_room_wanted(Session::kBetweenRows) > 0) why = "no room for its buffers";
++    if (why != beside_why_) {
++        if (why.empty()) basalt::log::info("basalt serve", "prompt read: beside the running slots");
++        else basalt::log::info("basalt serve", "prompt read: between the running slots' rounds (%s)", why.c_str());
++        beside_why_ = why;
++    }
++    return why.empty();
++}
++
++// A chunk beside the windows: what reads or writes state the windows use runs on the serving thread (mail_), the prompt
++// path's layers here. The slot's view, the drafters' prompt lane and its rings are this slot's; every expert stays home (the
++// chunk lends no slot and the elastic KV waits for its layers before it shrinks the cache, kv_fit_side).
++int64_t Engine::slot_read_beside(int b, const basalt::model::PrefillRequest& r, bool first_part, std::string& e) {
++    const basalt::core::OnDevice on(0);
++    mail_.enter();
++    struct Leave {
++        BesideMail& m;
++        ~Leave() { m.leave(); }
++    } leave{mail_};
++    basalt::core::SessionState& slot = slot_state(b);
++    basalt::core::SessionState& view = rviews[(size_t) b];
++    const int32_t* ids32 = r.tokens - r.pos;
++    const int64_t last = r.pos + r.total_tokens;
++    bool ok = true, claimed = false;
++    mail_.run([&] {
++        if (r.pos == 0 && !zero_slot(b, e)) { ok = false; return; }
++        // the pictures this read replaces (read_beside_ok let none before it through): the slot's text rotates as without them
++        if (!mrope_host.empty() && !vis_slot[(size_t) b].imgs.empty() && !vis_set(b, {}, false, e)) { ok = false; return; }
++        if (first_part && !drive.d.usage.empty()) sp.route_hist_reset();
++        // the running slots go to batch windows: a solo window's kernels wait on the host, so any call on the read's
++        // thread that waits for the whole device would never return
++        solo_leave(e);
++        claimed = reading_claims.claim(b);
++        if (!finish_loan_return(true, e)) { ok = false; return; }
++        (void) cudaGetLastError();
++        apply_pending(true);
++        if (!xq_drain()) { e = "an adaptive refill failed"; ok = false; return; }
++        read_no_split_ = false;
++        make_view(view, b);
++        sp.set_session(view);
++        read_ids_.resize((size_t) last + 1);
++        for (size_t i = 0; i < read_ids_.size(); ++i) read_ids_[i] = ids32[i];
++        if (df_on && claimed) dflash2.note_prompt(ids32, last + 1);
++        if (dm_on && claimed) dmtp.note_prompt(ids32, last + 1);
++        if (!df_rings(b, e)) { ok = false; return; }
++        df_read_sess = b;
++        sp.set_ple_warm(read_ids_.data(), r.pos, r.pos + r.n_tokens, last);
++        sp.set_warm(false);   // its allocations and frees would wait for the windows' kernels
++        if (read_share_ != nullptr) {   // the chunk's kernels on the share's SMs, the windows' on the whole card
++            if (!sp.set_stream(read_share_, e)) { ok = false; return; }
++            if (df_on) dflash2.set_prompt_stream((cudaStream_t) read_share_);
++        }
++        read_others_ = true;   // the lone running slot stays on batch windows (solo_enter)
++        loan_part_complete_ = false;
++    });
++    if (ok) {
++        PromptRead rd(*this, &view, read_ids_.data(), last, b);
++        ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);
++    }
++    mail_.run([&] {
++        loan_part_complete_ = ok;
++        slot.ple_prev[0] = view.ple_prev[0];
++        slot.ple_prev[1] = view.ple_prev[1];
++        slot.ple_token = view.ple_token;
++        sp.set_warm(true);
++        if (read_share_ != nullptr) {
++            if (df_on) dflash2.set_prompt_stream(nullptr);
++            if (!sp.set_stream(nullptr, e)) ok = false;
++        }
++        read_others_ = false;
++        if (!ok && claimed) reading_claims.finish(b);   // a failed read rolls its claim back
++        // a read that had to lend cache slots gives them back before the next window
++        bool lent = false;
++        for (const PfPart& p : pf_parts) lent = lent || !p.lent.empty();
++        if (ok && lent && !read_pause(e)) ok = false;
++    });
++    return ok ? 0 : 1;
++}
++
+ }  // namespace basalt::models::qwen4exp::serve
+diff --git a/src/models/qwen4exp/serve/verify.cpp b/src/models/qwen4exp/serve/verify.cpp
+index 7edb145d3..a1b8e9f73 100644
+--- a/src/models/qwen4exp/serve/verify.cpp
++++ b/src/models/qwen4exp/serve/verify.cpp
+@@ -201,6 +201,7 @@ int Engine::init_verify() {
+     for (const auto& xpe : xpeers)
+         if (xpe->valid()) ver.add_peer(xpe.get());
+     ver.set_cpu_warm(drive.d.pool, drive.d.src);
++    split_read_share();
+     // A lone active slot can bind the solo graphs even on a multi-slot server. Batched commits
+     // still use the segmented kernels, whose per-slot bound is independent of the solo width.
+     const int segment = std::min(o.spec, basalt::kernels::kSegMaxT);
+diff --git a/src/program/serve/prompt_window.hpp b/src/program/serve/prompt_window.hpp
+index b05d04edd..5f892f7dc 100644
+--- a/src/program/serve/prompt_window.hpp
++++ b/src/program/serve/prompt_window.hpp
+@@ -103,6 +103,10 @@ bool prompt_decode_windows(std::chrono::time_point<Clock> chunk_start, Ready rea
+     return true;
+ }
+ 
++/// A prompt path's products and attention may share work between the rows of a tile, counted from the chunk's first row.
++/// Cut at whole tiles, a read keeps the tiles it has in one part.
++constexpr int64_t kPromptTileRows = 256;
++
+ /// Chunk grid boundary and optional next-chunk lookahead span for a gridded text read in [at, text_end).
+ struct PromptGridSlice {
+     int grid = 0;
+@@ -122,9 +126,11 @@ inline bool admission_can_yield(int admit_slot, size_t n_slots, bool has_ppl, in
+ 
+ /// `one_part`: a read beside running slots shorter than the model's prefill_between_min_rows, read whole.
+ /// `alone_min_rows`: the fewest rows a chunk holds with no slot running (prefill_alone_min_rows).
++/// `running_min_rows`: the same beside running slots (prefill_running_min_rows, under half the grid): the cuts lie whole tiles
++/// (kPromptTileRows) from `at`, none leaves a shorter chunk, and no chunk grows past `window_rows`.
+ inline PromptGridSlice plan_prompt_grid(int64_t at, int64_t text_end, bool gridded, bool batch_running,
+                                         int window_rows, int alone_rows, int beside_rows, bool one_part = false,
+-                                        int alone_min_rows = 0) {
++                                        int alone_min_rows = 0, int running_min_rows = 0) {
+     PromptGridSlice s;
+     s.grid = gridded ? (batch_running ? (one_part ? 0 : window_rows) : alone_rows) : 0;
+     s.end = s.grid > 0 ? std::min(text_end, (at / s.grid + 1) * s.grid) : text_end;
+@@ -132,6 +138,15 @@ inline PromptGridSlice plan_prompt_grid(int64_t at, int64_t text_end, bool gridd
+         if (s.end - at < alone_min_rows) s.end = std::min(text_end, s.end + s.grid);
+         if (text_end - s.end < alone_min_rows) s.end = text_end;
+     }
++    if (s.grid > 0 && batch_running && running_min_rows > 0 && s.end < text_end) {
++        const auto tiled = [at](int64_t end) { return at + (end - at) / kPromptTileRows * kPromptTileRows; };
++        s.end = tiled(s.end);
++        if (s.end - at < running_min_rows) s.end = std::min(text_end, at + s.grid);
++        if (s.end < text_end && text_end - s.end < running_min_rows) {
++            s.end = tiled(text_end - running_min_rows);
++            if (s.end - at < running_min_rows) s.end = text_end;
++        }
++    }
+     s.beside = s.grid > 0 && batch_running && s.end - at >= beside_rows;
+     s.between = s.grid > 0 && batch_running && !s.beside;
+     if (s.grid > 0 && s.end < text_end && !s.between && !s.beside) {
+diff --git a/src/program/serve/session_engine.cpp b/src/program/serve/session_engine.cpp
+index 32a89978d..63d8b9b1a 100644
+--- a/src/program/serve/session_engine.cpp
++++ b/src/program/serve/session_engine.cpp
+@@ -149,6 +149,12 @@ bool SessionRuntime::read_window_ready() {
+     return prompt_read_queue(in_lines, bs);
+ }
+ 
++bool SessionRuntime::beside_window_ready() {
++    if ((halted() && !(stop_req.load() && !stdin_lost.load() && !ram_stopped())) || !batch_on()) return false;
++    std::lock_guard<std::mutex> lk(in_mu);
++    return prompt_read_queue(in_lines, bs);
++}
++
+ // VRAM <mib>: the session leaves that much free from now on; VRAM alone: the start's reserve.  One reply line.
+ bool SessionRuntime::vram_command(const std::string& cmd, std::string& e, bool, std::string* reply) {
+     char* end = nullptr;
+diff --git a/src/program/serve/session_request_read.cpp b/src/program/serve/session_request_read.cpp
+index 338494584..9bc2b5d1c 100644
+--- a/src/program/serve/session_request_read.cpp
++++ b/src/program/serve/session_request_read.cpp
+@@ -301,6 +301,7 @@ Flow SessionRequest::read_to(int64_t to) {
+                                      ? (int64_t) rt_.session().prefill_mixed_chunk_rows()
+                                      : 16384;
+     const bool cap_span = can_yield || blocks_.size() > 64;
++    rt_.session().prefill_from(at);
+     const bool one_part = to - at < rt_.session().prefill_between_min_rows();
+     while (at < to) {
+         const bool has_block_in_span = next_block_ < blocks_.size() && blocks_[next_block_].at < to &&
+@@ -386,7 +387,8 @@ Flow SessionRequest::read_to(int64_t to) {
+             const int alone_rows = gridded && !batch_running ? rt_.session().prefill_alone_rows() : 0;
+             const PromptGridSlice gs = plan_prompt_grid(
+                 at, text_end, gridded, batch_running, rt_.session().prefill_window_rows(), alone_rows,
+-                rt_.session().prefill_beside_rows(), one_part, rt_.session().prefill_alone_min_rows());
++                blocks_.empty() ? rt_.session().prefill_beside_rows() : (std::numeric_limits<int>::max)(), one_part,   // pictures: between
++                rt_.session().prefill_alone_min_rows(), rt_.session().prefill_running_min_rows());
+             const int grid = gs.grid;
+             const int64_t end = gs.end;
+             pr.tokens = ids32.data() + at;
+@@ -514,10 +516,21 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
+     } release;
+     // each step: the running slots' round first, then the chunk takes the step's budget (model::step_tokens)
+     auto& credit = basalt::model::beside_credit();
+-    credit.store(basalt::model::step_tokens(rt_.last_round_rows));
++    const bool paced = ses.prefill_beside_paced();
++    credit.store(paced ? basalt::model::step_tokens(rt_.last_round_rows) : INT64_MAX / 2);
+     basalt::model::beside_waiting().store(false);
+     while (!done.load(std::memory_order_acquire)) {
+-        if (!failed && rt_.read_window_ready()) {
++        ses.beside_service();
++        if (!paced) {   // the rounds run whenever they are ready, the chunk unheld
++            if (!failed && rt_.beside_window_ready()) {
++                if (!rt_.next_batch_window()) failed = true;
++                basalt::core::progress_beat();
++            } else {
++                std::this_thread::sleep_for(std::chrono::microseconds(50));
++            }
++            continue;
++        }
++        if (!failed && rt_.beside_window_ready()) {
+             // the next round once the chunk has spent most of this step's share (or waits for credit): its last slices
+             // overlap the round
+             if (!basalt::model::beside_waiting().load(std::memory_order_acquire) &&
+diff --git a/src/program/serve/session_runtime.hpp b/src/program/serve/session_runtime.hpp
+index 364c68dc3..77719904d 100644
+--- a/src/program/serve/session_runtime.hpp
++++ b/src/program/serve/session_runtime.hpp
+@@ -78,6 +78,8 @@ public:
+     void print_info() override;
+     bool prompt_window_ready();
+     bool read_window_ready();
++    /// Beside a chunk: a STOP ends the read, not the running slots, so their windows go on until the chunk does.
++    bool beside_window_ready();
+     bool next_batch_window() override;
+     bool swap_out(int b);
+     bool swap_in(int b);
+diff --git a/tests/core/green_ctx_test.cu b/tests/core/green_ctx_test.cu
+new file mode 100644
+index 000000000..fd65a9c0c
+--- /dev/null
++++ b/tests/core/green_ctx_test.cu
+@@ -0,0 +1,93 @@
++// tests/core/green_ctx_test.cu - half of the card's SMs (core/green_ctx.hpp): the share's size, that a kernel on its stream
++// runs on no more SMs than that while one on the card's own stream reaches more, and that both write the same result.
++// --cpu: the arithmetic alone.  Exit 77 (skipped): no GPU, or one that cannot be split.
++#include "basalt/core/green_ctx.hpp"
++
++#include <cuda_runtime.h>
++
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <vector>
++
++namespace green = basalt::core::green;
++
++static int g_fail = 0;
++static void check(bool ok, const char* what) {
++    if (!ok) { std::fprintf(stderr, "FAIL %s\n", what); ++g_fail; }
++}
++
++constexpr int kSms = 1024;
++
++// each block marks its SM and works long enough that the blocks of one launch fill every SM they may use
++__global__ void mark(int* seen, uint32_t* out, int rounds) {
++    unsigned sm;
++    asm volatile("mov.u32 %0, %%smid;" : "=r"(sm));
++    if (threadIdx.x == 0 && sm < (unsigned) kSms) atomicExch(seen + sm, 1);
++    uint32_t v = blockIdx.x * blockDim.x + threadIdx.x;
++    for (int i = 0; i < rounds; ++i) v = v * 1664525u + 1013904223u;
++    out[blockIdx.x * blockDim.x + threadIdx.x] = v;
++}
++
++struct Buffers {
++    int* seen = nullptr;
++    uint32_t* out = nullptr;
++    ~Buffers() { cudaFree(seen); cudaFree(out); }
++};
++
++static int count_sms(cudaStream_t s, Buffers& b, std::vector<uint32_t>& out, int blocks) {
++    std::vector<int> seen((size_t) kSms);
++    out.resize((size_t) blocks * 256);
++    check(cudaMemsetAsync(b.seen, 0, sizeof(int) * (size_t) kSms, s) == cudaSuccess, "the marks are cleared");
++    mark<<<blocks, 256, 0, s>>>(b.seen, b.out, 20000);
++    check(cudaGetLastError() == cudaSuccess, "the kernel launches");
++    check(cudaMemcpyAsync(out.data(), b.out, out.size() * 4, cudaMemcpyDeviceToHost, s) == cudaSuccess, "the rows are copied");
++    check(cudaMemcpyAsync(seen.data(), b.seen, seen.size() * sizeof(int), cudaMemcpyDeviceToHost, s) == cudaSuccess, "the marks are copied");
++    check(cudaStreamSynchronize(s) == cudaSuccess, "the stream finishes");
++    int n = 0;
++    for (const int v : seen) n += v != 0;
++    return n;
++}
++
++static void sizes() {
++    check(green::half_share(170, 8, 8) == 80, "half of 170 in steps of 8");
++    check(green::half_share(170, 2, 2) == 84, "half of 170 in steps of 2");
++    check(green::half_share(64, 8, 8) == 32, "an even half");
++    check(green::half_share(14, 8, 8) == 0, "a half under one step");
++    check(green::half_share(36, 2, 24) == 0, "a half under the least part");
++    check(green::half_share(0, 8, 8) == 0 && green::half_share(170, 0, 8) == 0, "no card or no step");
++}
++
++int main(int argc, char** argv) {
++    sizes();
++    if (argc > 1 && std::strcmp(argv[1], "--cpu") == 0) return g_fail ? 1 : 0;
++    int n_dev = 0;
++    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) return g_fail ? 1 : 77;
++    std::string why;
++    if (!green::init_half(why)) {
++        std::printf("no share: %s\n", why.c_str());
++        check(green::stream() == nullptr && green::sms() == 0, "no share gives no stream");
++        return g_fail ? 1 : 77;
++    }
++    check(green::init_half(why), "a second init keeps the share");
++    const cudaStream_t part = (cudaStream_t) green::stream();
++    cudaStream_t whole = nullptr;
++    check(part != nullptr, "a stream on the share");
++    check(cudaStreamCreateWithFlags(&whole, cudaStreamNonBlocking) == cudaSuccess, "a stream on the card");
++    const int blocks = green::card_sms() * 16;
++    Buffers b;
++    check(cudaMalloc((void**) &b.seen, sizeof(int) * (size_t) kSms) == cudaSuccess, "the marks' buffer");
++    check(cudaMalloc((void**) &b.out, (size_t) blocks * 256 * 4) == cudaSuccess, "the rows' buffer");
++    if (g_fail) return 1;
++    std::vector<uint32_t> on_part, on_whole;
++    const int p = count_sms(part, b, on_part, blocks), w = count_sms(whole, b, on_whole, blocks);
++    std::printf("share %d of %d SMs; a kernel ran on %d of them, on %d without the share\n", green::sms(), green::card_sms(), p, w);
++    check(green::sms() > 0 && 2 * green::sms() <= green::card_sms(), "the share is at most half the card");
++    check(p > 0 && p <= green::sms(), "the share's kernel stays on the share");
++    check(w > green::sms(), "the card's own stream reaches more SMs");
++    check(on_part == on_whole, "both give the same rows");
++    cudaStreamDestroy(part);
++    cudaStreamDestroy(whole);
++    return g_fail ? 1 : 0;
++}
+diff --git a/tests/models/qwen4exp/serve/beside_mail_test.cpp b/tests/models/qwen4exp/serve/beside_mail_test.cpp
+new file mode 100644
+index 000000000..7c6ed663b
+--- /dev/null
++++ b/tests/models/qwen4exp/serve/beside_mail_test.cpp
+@@ -0,0 +1,101 @@
++// tests/models/qwen4exp/serve/beside_mail_test.cpp - a chunk's worker posts work to the serving thread: the work runs on
++// the serving thread and only inside service(), run() returns after it ran, a call off the worker (or outside enter/leave)
++// runs at once, and drain() keeps serving posted work until the worker's layers are done.
++#include "models/qwen4exp/serve/beside_mail.hpp"
++
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <thread>
++
++namespace {
++using basalt::models::qwen4exp::serve::BesideMail;
++
++int failures = 0;
++void check(bool ok, const char* what) {
++    std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
++    if (!ok) ++failures;
++}
++
++// the serving thread's loop: services until the worker is done
++void serve_until(BesideMail& m, const std::atomic<bool>& done) {
++    while (!done.load()) {
++        m.service();
++        std::this_thread::sleep_for(std::chrono::microseconds(20));
++    }
++}
++
++void test_posted_work_runs_on_server() {
++    BesideMail m;
++    const std::thread::id server = std::this_thread::get_id();
++    std::atomic<bool> done{false};
++    int ran = 0;
++    bool on_server = true, after = false;
++    std::thread worker([&] {
++        m.enter();
++        for (int i = 0; i < 100; ++i)
++            m.run([&] {
++                on_server = on_server && std::this_thread::get_id() == server;
++                ++ran;
++            });
++        after = ran == 100;   // run() returned only once the work ran
++        m.leave();
++        done = true;
++    });
++    serve_until(m, done);
++    worker.join();
++    check(ran == 100, "every posted job ran once");
++    check(on_server, "posted work ran on the serving thread");
++    check(after, "run() returns after its work ran");
++}
++
++void test_inline_off_worker() {
++    BesideMail m;
++    int ran = 0;
++    m.run([&] { ++ran; });   // no chunk beside: at once
++    check(ran == 1, "outside enter/leave, run() runs at once");
++    std::atomic<bool> entered{false}, release{false};
++    std::thread worker([&] {
++        m.enter();
++        entered = true;
++        while (!release.load()) std::this_thread::sleep_for(std::chrono::microseconds(20));
++        m.leave();
++    });
++    while (!entered.load()) std::this_thread::sleep_for(std::chrono::microseconds(20));
++    m.run([&] { ++ran; });   // the serving thread itself, while a chunk is beside: at once, no deadlock
++    check(ran == 2, "on the serving thread, run() runs at once while a chunk is beside");
++    check(m.on(), "on() while the worker is between enter and leave");
++    release = true;
++    worker.join();
++    check(!m.on(), "off after leave");
++}
++
++void test_drain_serves_until_layers_done() {
++    BesideMail m;
++    std::atomic<bool> busy{true}, done{false};
++    int ran = 0;
++    std::thread worker([&] {
++        m.enter();
++        std::this_thread::sleep_for(std::chrono::milliseconds(5));
++        m.run([&] { ++ran; });   // the chunk's on_chunk while the server drains
++        busy = false;            // the layers are done
++        m.run([&] { ++ran; });   // the epilogue
++        m.leave();
++        done = true;
++    });
++    m.drain(busy);
++    check(!busy.load() && ran == 1, "drain served the posted work and returned when the layers were done");
++    serve_until(m, done);
++    worker.join();
++    check(ran == 2, "work posted after the drain runs at the next service");
++}
++
++}  // namespace
++
++int main() {
++    test_posted_work_runs_on_server();
++    test_inline_off_worker();
++    test_drain_serves_until_layers_done();
++    std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
++    return failures ? 1 : 0;
++}
+diff --git a/tests/program/batch_plan_test.cpp b/tests/program/batch_plan_test.cpp
+index 2b3ef4910..d7004584b 100644
+--- a/tests/program/batch_plan_test.cpp
++++ b/tests/program/batch_plan_test.cpp
+@@ -143,6 +143,29 @@ void prompt_windows() {
+         const PromptGridSlice b = plan_prompt_grid(8192, 16384 + 100, true, true, 8192, 65536, kInf, false, 16384);
+         check(b.end == 16384 && b.between, "the least chunk leaves a read beside running slots on its grid");
+     }
++    {
++        // Beside running slots with a least chunk: every read is covered, no chunk is short unless the read is, none grows.
++        bool covered = true, least = true, bounded = true, tiled = true;
++        for (int64_t from : {0, 1, 100, 6143, 6144, 6145, 8000, 8191, 8192, 12000})
++            for (int64_t n = 1; n <= 30000; n += n < 5000 ? 1 : 37) {
++                const int64_t to = from + n;
++                int64_t at = from;
++                while (at < to) {
++                    const PromptGridSlice s = plan_prompt_grid(at, to, true, true, 8192, 65536, 1, false, 16384, 2048);
++                    if (s.end <= at || s.end > to) { covered = false; break; }
++                    least = least && (s.end - at >= 2048 || n < 2048);
++                    bounded = bounded && s.end - at <= 8192;
++                    tiled = tiled && (s.end == to || (s.end - from) % 256 == 0);
++                    at = s.end;
++                }
++            }
++        check(covered, "a least chunk beside running slots covers every read");
++        check(least, "no chunk of a longer read is under the least one");
++        check(bounded, "no chunk grows past the window grid");
++        check(tiled, "every cut beside running slots is whole tiles from the read's start");
++        const PromptGridSlice t = plan_prompt_grid(0, 8192 + 100, true, true, 8192, 65536, 1, false, 16384, 2048);
++        check(t.end == 6144 && t.beside, "the cut before a short rest moves back");
++    }
+     {
+         // Peer between-chunks model (window_rows=4096, alone_rows=0): chunks only when another slot decodes and span >= 2*4096.
+         const PromptGridSlice bp = plan_prompt_grid(0, 20000, true, true, 4096, 0, kInf, false);

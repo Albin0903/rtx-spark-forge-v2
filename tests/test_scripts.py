@@ -3,11 +3,17 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+import types
 import unittest
+import unittest.mock
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "tools")]
+import agents  # noqa: E402
 import check_answers  # noqa: E402
 import check_repo  # noqa: E402
 import measure  # noqa: E402
@@ -50,6 +56,54 @@ class Measure(unittest.TestCase):
 
     def test_prompts_differ_by_seed(self):
         self.assertNotEqual(measure.filler(400, 1), measure.filler(400, 2))
+
+
+class Agents(unittest.TestCase):
+    def test_the_first_token_of_the_reasoning_ends_the_wait(self):
+        class Server(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.end_headers()
+                for wait, delta in ((0, {"role": "assistant"}), (0, {"reasoning_content": "hm"}), (0.5, {"content": "ok"})):
+                    time.sleep(wait)
+                    self.wfile.write(b"data: " + json.dumps({"choices": [{"delta": delta}]}).encode() + b"\n\n")
+                    self.wfile.flush()
+                usage = {"completion_tokens": 2, "prompt_tokens": 10, "prompt_tokens_details": {"cached_tokens": 6}}
+                self.wfile.write(b"data: " + json.dumps({"choices": [], "usage": usage}).encode() + b"\n\ndata: [DONE]\n\n")
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Server)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            answer = agents.stream(f"http://127.0.0.1:{server.server_port}", "m", [], 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertGreater(answer["end"] - answer["first"], 0.4)
+        self.assertEqual((answer["text"], answer["tokens"]), ("ok", 2))
+        leg = agents.summary("x1", [answer])
+        self.assertEqual((leg["read"], leg["cached"]), (4, 0.6))
+
+    def test_a_replay_asks_each_agent_its_own_task_turn_by_turn(self):
+        asked = []
+
+        def stream(url, model, messages, tokens, **more):
+            asked.append((messages[0]["content"], tokens, more["tools"]))
+            return {"start": 0.0, "first": 0.5, "end": 1.0, "text": "", "tokens": tokens, "prompt": 10, "cached": 5}
+
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "traces").mkdir()
+            for name in "ab":
+                rows = [{"messages": [{"role": "system", "content": name}], "target_output_tokens": n} for n in (3, 4, 5)]
+                (Path(folder) / "traces" / f"{name}.jsonl").write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+            with unittest.mock.patch.object(agents, "stream", stream):
+                leg = agents.replay(types.SimpleNamespace(url="", alias="m"), 2, Path(folder), 2)
+        self.assertEqual(sorted(asked), [("[agent 2.0]\na", 3, []), ("[agent 2.0]\na", 4, []),
+                                         ("[agent 2.1]\nb", 3, []), ("[agent 2.1]\nb", 4, [])])
+        self.assertEqual((leg["requests"], leg["tokens"], leg["wait_median"]), (4, 14, 0.5))
 
 
 class Profiles(unittest.TestCase):

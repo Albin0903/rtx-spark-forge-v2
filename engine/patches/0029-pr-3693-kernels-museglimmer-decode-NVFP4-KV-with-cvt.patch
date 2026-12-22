@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bjh1004 <bjh1004@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:31:59 +0100
+Subject: [PATCH 29/44] pr#3693: kernels, museglimmer: decode NVFP4 KV with
+ cvt.rn.f16x2.e2m1x2 (@bjh1004)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/models/museglimmer/kernels/kv_fp4.cuh | 6 ------
+ 1 file changed, 6 deletions(-)
+
+diff --git a/src/models/museglimmer/kernels/kv_fp4.cuh b/src/models/museglimmer/kernels/kv_fp4.cuh
+index 0eaa097f3..2d55eae70 100644
+--- a/src/models/museglimmer/kernels/kv_fp4.cuh
++++ b/src/models/museglimmer/kernels/kv_fp4.cuh
+@@ -37,12 +37,6 @@ __device__ __forceinline__ uint32_t kv4_code(float v) {
+     return m | ((__float_as_uint(v) >> 31) << 3);
+ }
+ 
+-/// An E2M1 code's value: its sign, exponent and mantissa bits land on an fp16's bits 15 and 11..9, which is the value times
+-/// 2^-14.
+-__device__ __forceinline__ float kv4_value(uint32_t code) {
+-    return __half2float(__ushort_as_half((unsigned short) (((code & 8u) << 12) | ((code & 7u) << 9)))) * 16384.0f;
+-}
+-
+ /// Eight channels from four code bytes (channel 2i in byte i's low nibble) and their group's scale byte, as four fp16 pairs.
+ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_code) {
+     const unsigned short sh = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) scale_code, __NV_E4M3).x;

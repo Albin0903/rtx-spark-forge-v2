@@ -1,0 +1,604 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Noir-Lime <Noir-Lime@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:31:58 +0100
+Subject: [PATCH 26/44] pr#3426: kernels: BF16 multi-row products and the
+ router take wider tiles (@Noir-Lime)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ cmake/tests_runs_kernels.cmake       |   4 +
+ include/basalt/kernels/bf16_gemv.hpp |   5 +
+ include/basalt/kernels/router.hpp    |   5 +
+ src/kernels/cuda/native_bf16.cu      | 134 +++++++++++--
+ src/kernels/cuda/router.cu           |  50 ++++-
+ tests/kernels/mmvf_wide_parity.cpp   | 269 +++++++++++++++++++++++++++
+ 6 files changed, 449 insertions(+), 18 deletions(-)
+ create mode 100644 tests/kernels/mmvf_wide_parity.cpp
+
+diff --git a/cmake/tests_runs_kernels.cmake b/cmake/tests_runs_kernels.cmake
+index eb482e05a..eacb83492 100644
+--- a/cmake/tests_runs_kernels.cmake
++++ b/cmake/tests_runs_kernels.cmake
+@@ -660,6 +660,10 @@ add_executable(bf16_gemv_parity tests/kernels/bf16_gemv_parity.cpp)
+ target_include_directories(bf16_gemv_parity PRIVATE ${_gpu_include_directories})
+ target_link_libraries(bf16_gemv_parity PRIVATE kernels ${_gpu_runtime_target})
+ basalt_gpu_test(NAME bf16_gemv_parity COMMAND bf16_gemv_parity --selftest)
++add_executable(mmvf_wide_parity tests/kernels/mmvf_wide_parity.cpp)
++target_include_directories(mmvf_wide_parity PRIVATE ${_gpu_include_directories})
++target_link_libraries(mmvf_wide_parity PRIVATE kernels ${_gpu_runtime_target})
++basalt_gpu_test(NAME mmvf_wide_parity COMMAND mmvf_wide_parity)
+ 
+ if(BASALT_MODEL_QWEN4EXP)
+ add_executable(s_gemv_q8k_parity tests/models/qwen4exp/kernels/s_gemv_q8k_parity.cpp)
+diff --git a/include/basalt/kernels/bf16_gemv.hpp b/include/basalt/kernels/bf16_gemv.hpp
+index 2f28909eb..7c58a7748 100644
+--- a/include/basalt/kernels/bf16_gemv.hpp
++++ b/include/basalt/kernels/bf16_gemv.hpp
+@@ -66,6 +66,11 @@ void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64
+ /// once per tile of 8 rows, every output bit-identical to its own single-row call.
+ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                                int64_t n_in, int64_t n_out, int n_tok, void* stream);
++/// bf16_gemv_fp32_mmvf_multi with the tile chosen: `rb` -1 the pick of the plain call; 0 the tiled kernels (a few weight rows
++/// and eight tokens a block); 8, 16 or 32 the activation-stationary tile with that many weight rows a block (n_in 2048, 3072
++/// or 768). Every choice gives the same bits; a test and a microbench pick among them.
++void bf16_gemv_fp32_mmvf_multi_rb(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
++                                  int64_t n_in, int64_t n_out, int n_tok, int rb, void* stream);
+ /// Two matrices of the same input width over the same n_tok rows in one launch: y0[t * ldy0 + j] = w0 row j . x row
+ /// t (j < n0), y1[t * ldy1 + j] = w1 row j . x row t (j < n1); every output bit-identical to its own single-row
+ /// bf16_gemv_fp32_mmvf call.
+diff --git a/include/basalt/kernels/router.hpp b/include/basalt/kernels/router.hpp
+index d29f86828..70c3b6141 100644
+--- a/include/basalt/kernels/router.hpp
++++ b/include/basalt/kernels/router.hpp
+@@ -40,6 +40,11 @@ void router_logits_bf16(const float* x, const uint16_t* gate, int n_tokens, cons
+ /// Target gate: one to four 3072-wide rows by 512 BF16 experts (router_logits_bf16's bits). The gate is read-only and
+ /// independent of all preceding work: it is staged before the launch dependency.
+ void router_logits_3072(const float* x, const uint16_t* gate, int rows, float* logits, void* stream);
++/// router_logits_bf16 with the launch chosen: `blocks` 0 the plain call's pick; -1 the row-at-a-time kernel; above 0 the
++/// register-cached kernel (n_embd 3072 or 5120) with that many blocks along the experts. Every choice gives the same bits; a
++/// test and a microbench pick among them.
++void router_logits_bf16_blocks(const float* x, const uint16_t* gate, int n_tokens, const RouterArgs& a, float* logits, int blocks,
++                               void* stream);
+ void router_bf16(const float* x, const uint16_t* gate, const float* bias, int n_tokens, const RouterArgs& a, float* logits,
+                  int32_t* ids, float* weights, void* stream);
+ 
+diff --git a/src/kernels/cuda/native_bf16.cu b/src/kernels/cuda/native_bf16.cu
+index b9ce90caa..9f14e7981 100644
+--- a/src/kernels/cuda/native_bf16.cu
++++ b/src/kernels/cuda/native_bf16.cu
+@@ -259,6 +259,67 @@ __global__ void __launch_bounds__(256, 2) bf16_f32_mmvf_x2048_kernel(const float
+     }
+ }
+ 
++// bf16_f32_mmvf_x2048_kernel's tile for the other widths a batch window runs (n_in == 2 * BS * PPT, so a thread's PPT pairs, the
++// pairs t, t + BS, .., are its whole chain of the single-row kernel): the tile's eight activation rows stay in registers while
++// the block walks RB weight rows four at a time, and a group's 32 (row, token) sums leave the warps as one reduce-scatter. The
++// BS / 32 warps' totals meet in the single-row kernel's second warp sum, whose lanes past the warps hold zeros.
++template <int BS, int PPT, int RB, int MINB>
++__global__ void __launch_bounds__(BS, MINB) bf16_f32_mmvf_xwide_kernel(const float* x, int64_t ldx, const uint16_t* __restrict__ w,
++                                                                    float* __restrict__ y, int64_t ldy, int n_tok, int n_out) {
++    constexpr int NT = 8, NW = BS / 32, N_IN = 2 * BS * PPT;
++    static_assert(BS % 32 == 0 && NW <= 8 && RB % 4 == 0, "whole warps, at most eight, weight rows in groups of four");
++    pdl_wait();
++    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
++    const int k0 = blockIdx.y * NT;
++    x += (size_t) k0 * ldx;
++    y += (size_t) k0 * ldy;
++    n_tok = min(n_tok - k0, NT);
++    float2 in[PPT][NT];
++#pragma unroll
++    for (int ii = 0; ii < PPT; ++ii)
++#pragma unroll
++        for (int k = 0; k < NT; ++k)
++            in[ii][k] = k < n_tok ? reinterpret_cast<const float2*>(x + (size_t) k * ldx)[t + ii * BS] : make_float2(0.f, 0.f);
++    __shared__ float partials[2][32][9];   // [group parity][item][warp], a row of nine: no bank conflicts either way
++    const int rbase = blockIdx.x * RB;
++#pragma unroll 1
++    for (int g = 0; g < RB / 4; ++g) {
++        const int r0 = rbase + g * 4;
++        float acc[32];
++#pragma unroll
++        for (int i = 0; i < 32; ++i) acc[i] = 0.0f;
++#pragma unroll
++        for (int r = 0; r < 4; ++r) {
++            if (r0 + r >= n_out) break;
++            uint32_t wd[PPT];
++#pragma unroll
++            for (int ii = 0; ii < PPT; ++ii) wd[ii] = reinterpret_cast<const uint32_t*>(w + (size_t) (r0 + r) * N_IN)[t + ii * BS];
++#pragma unroll
++            for (int ii = 0; ii < PPT; ++ii) {
++                const float w0 = f32_from_bf16((uint16_t) wd[ii]), w1 = f32_from_bf16((uint16_t) (wd[ii] >> 16));
++#pragma unroll
++                for (int k = 0; k < NT; ++k) {
++                    acc[r * NT + k] = __fmaf_rn(w0, in[ii][k].x, acc[r * NT + k]);
++                    acc[r * NT + k] = __fmaf_rn(w1, in[ii][k].y, acc[r * NT + k]);
++                }
++            }
++        }
++        float* const pb = &partials[g & 1][0][0];
++        pb[lane * 9 + warp] = mmvf_reduce_scatter<32>(acc, lane);   // lane l: item l's total over this warp
++        __syncthreads();
++        if (warp == 0) {
++            // the single-row kernel's second warp sum over partials[0..31] (the warps' totals, then zeros): each of the first
++            // eight is added to a zero first, then the xor tree 4, 2, 1
++            float q[8];
++#pragma unroll
++            for (int i = 0; i < 8; ++i) q[i] = (i < NW ? pb[lane * 9 + i] : 0.0f) + 0.0f;
++            const float e = ((q[0] + q[4]) + (q[2] + q[6])) + ((q[1] + q[5]) + (q[3] + q[7]));
++            const int r = lane >> 3, k = lane & 7;
++            if (k < n_tok && r0 + r < n_out) y[(size_t) k * ldy + r0 + r] = e;
++        }
++    }
++}
++
+ // Same x-stationary 2048-column tile as bf16_f32_mmvf_x2048_kernel for two weights sharing x:
+ // blocks [0, b0_count) cover (w0, y0, n0) and blocks [b0_count, b0_count + b1_count) cover (w1, y1, n1), so no block
+ // ever straddles the boundary and the inner loop has no per-row branch.
+@@ -481,6 +542,37 @@ int sm_count() {
+     return sms[dev];
+ }
+ 
++// The weight rows a block of the activation-stationary tile takes (8, 16 or 32): the fewest waves of blocks, times the rows a
++// block walks plus, for the one-block-an-SM tile, what a wave spends loading its activations (about twelve rows' time); a tie
++// takes the larger for the one-block-an-SM tile (it reads the activations fewer times) and the smaller for the three-block one.
++int xs_pick(int64_t n_out, unsigned tiles, int blocks_per_sm) {
++    const int64_t wave = (int64_t) blocks_per_sm * sm_count();
++    int best = 8;
++    int64_t best_cost = INT64_MAX;
++    for (const int rb : {8, 16, 32}) {
++        const int64_t blocks = ((n_out + rb - 1) / rb) * (int64_t) tiles;
++        const int64_t cost = ((blocks + wave - 1) / wave) * (rb + (blocks_per_sm == 1 ? 12 : 0));
++        if (cost < best_cost || (cost == best_cost && blocks_per_sm == 1)) best = rb, best_cost = cost;
++    }
++    return best;
++}
++
++// the 2048-wide tile's own pick: the smallest RB that keeps the grid to one wave (two blocks an SM), else 32
++int xs_pick_2048(int64_t n_out, unsigned tiles) {
++    const int64_t wave = 2 * (int64_t) sm_count();
++    return ((n_out + 7) / 8) * (int64_t) tiles <= wave ? 8 : ((n_out + 15) / 16) * (int64_t) tiles <= wave ? 16 : 32;
++}
++
++template <int BS, int PPT, int MINB>
++void launch_xs(int rb, const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int n_tok, int n_out, unsigned tiles,
++               cudaStream_t st) {
++    const dim3 g((unsigned) ((n_out + rb - 1) / rb), tiles);
++    if (rb == 32) launch_pdl(bf16_f32_mmvf_xwide_kernel<BS, PPT, 32, MINB>, g, dim3(BS), 0, st, x, ldx, w, y, ldy, n_tok, n_out);
++    else if (rb == 16) launch_pdl(bf16_f32_mmvf_xwide_kernel<BS, PPT, 16, MINB>, g, dim3(BS), 0, st, x, ldx, w, y, ldy, n_tok, n_out);
++    else if (rb == 8) launch_pdl(bf16_f32_mmvf_xwide_kernel<BS, PPT, 8, MINB>, g, dim3(BS), 0, st, x, ldx, w, y, ldy, n_tok, n_out);
++    else throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi_rb: rb is 0, 8, 16 or 32");
++}
++
+ // bf16_f32_mmvf_xs_kernel for n_in 384, 768 or 3072 and a window of up to 32 tokens (false: another shape, or x/w not
+ // aligned for its pair loads). Tile width NT and rows a block R: one token a row a block; few rows (<= sm_count):
+ // two-token tiles of four rows, more blocks for the same x; then wider tiles as the rows grow, and nine tokens as one
+@@ -532,9 +624,9 @@ bool mmvf_xs(const float* x, int64_t ldx, const uint16_t* w0, float* y0, int64_t
+ 
+ }  // namespace
+ 
+-void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+-                               int64_t n_in, int64_t n_out, int n_tok, void* stream) {
+-    if (n_out > 0 && n_out <= std::numeric_limits<int>::max() &&
++void bf16_gemv_fp32_mmvf_multi_rb(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
++                                  int64_t n_in, int64_t n_out, int n_tok, int rb, void* stream) {
++    if (rb < 0 && n_out > 0 && n_out <= std::numeric_limits<int>::max() &&
+         mmvf_xs(x, ldx, w, y, ldy, (int) n_out, w, y, ldy, 0, n_in, n_tok, (cudaStream_t) stream))
+         return;
+     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
+@@ -546,16 +638,27 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
+     // row read once per block)
+     const unsigned tiles = (unsigned) ((n_tok + 7) / 8);
+     const int rows = tiles >= 4 ? 4 : 2;   // a window of up to 16 tokens: two weight rows a block, so a block reads each activation row once for both
+-    if (tiles >= 2 && n_in == 2048 && mmvf_block_size(n_in) == 256) {
+-        // one block a tile of eight tokens and RB weight rows (2 blocks/SM -> wave = 2 * sm_count):
+-        // pick the smallest RB that keeps the grid to one wave, else RB = 32
+-        const int64_t wave = 2 * (int64_t) sm_count();
+-        const int rb = ((n_out + 7) / 8) * (int64_t) tiles <= wave ? 8
+-                     : ((n_out + 15) / 16) * (int64_t) tiles <= wave ? 16 : 32;
+-        const dim3 g2((unsigned) ((n_out + rb - 1) / rb), tiles);
+-        if (rb == 32) launch_pdl(bf16_f32_mmvf_x2048_kernel<32>, g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
+-        else if (rb == 16) launch_pdl(bf16_f32_mmvf_x2048_kernel<16>, g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
+-        else launch_pdl(bf16_f32_mmvf_x2048_kernel<8>, g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
++    const int bs = mmvf_block_size(n_in);
++    const bool g2048 = n_in == 2048 && bs == 256, g3072 = n_in == 3072 && bs == 256, g768 = n_in == 768 && bs == 192;
++    if (rb > 0 && !(g2048 || g3072 || g768))
++        throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi_rb: no activation-stationary tile for this n_in");
++    // a narrow product (under 512 weight rows) in a window the tiled kernel still takes two rows a block for (up to 24 tokens)
++    // has too few blocks for the wide tile
++    const bool narrow = rb < 0 && !g2048 && n_out < 512 && tiles < 4;
++    if (rb != 0 && !narrow && (g2048 || g3072 || g768) && (tiles >= 2 || rb > 0)) {
++        // one block a tile of eight tokens and RB weight rows, the tile's activations held in registers; the 2048-wide tile
++        // runs two blocks an SM, the 3072-wide one block (its registers hold six pairs of eight rows), the 768-wide three
++        int pick = rb;
++        if (pick < 0) pick = g2048 ? xs_pick_2048(n_out, tiles) : xs_pick(n_out, tiles, g768 ? 3 : 1);
++        if (g2048) {   // the original 2048-wide tile, as it was
++            const dim3 g2((unsigned) ((n_out + pick - 1) / pick), tiles);
++            if (pick == 32) launch_pdl(bf16_f32_mmvf_x2048_kernel<32>, g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
++            else if (pick == 16) launch_pdl(bf16_f32_mmvf_x2048_kernel<16>, g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
++            else if (pick == 8) launch_pdl(bf16_f32_mmvf_x2048_kernel<8>, g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
++            else throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi_rb: rb is 0, 8, 16 or 32");
++        }
++        else if (g3072) launch_xs<256, 6, 1>(pick, x, ldx, w, y, ldy, n_tok, (int) n_out, tiles, st);
++        else launch_xs<192, 2, 3>(pick, x, ldx, w, y, ldy, n_tok, (int) n_out, tiles, st);
+         const cudaError_t r2 = cudaGetLastError();
+         if (r2 != cudaSuccess)
+             throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(r2));
+@@ -589,6 +692,11 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
+         throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(result));
+ }
+ 
++void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
++                               int64_t n_in, int64_t n_out, int n_tok, void* stream) {
++    bf16_gemv_fp32_mmvf_multi_rb(x, ldx, w, y, ldy, n_in, n_out, n_tok, -1, stream);
++}
++
+ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
+                          int64_t n_in, int64_t n_out, void* stream) {
+     if (n_in <= 0 || (n_in & 1) != 0 || n_in > std::numeric_limits<int>::max() ||
+diff --git a/src/kernels/cuda/router.cu b/src/kernels/cuda/router.cu
+index e300a84eb..1b1abe163 100644
+--- a/src/kernels/cuda/router.cu
++++ b/src/kernels/cuda/router.cu
+@@ -39,6 +39,8 @@ constexpr int kMaxVec = 8;          // float4 per thread: n_embd <= 4 * kMaxVec
+ constexpr int kMaxExpert = 512;
+ constexpr int kRowsMinTok = 64;     // tokens from which a launch takes several gate rows a block
+ constexpr int kWideTok = 32;        // tokens from which a 2304-wide launch takes 8 gate rows a block (a batch window)
++constexpr int kXregWindowTok = 17;  // tokens from which a BF16 gate's batch window takes the register-cached path
++constexpr int kBatchRows = 128;     // the rows of the widest batch window
+ 
+ __device__ __forceinline__ float warp_sum(float v) {
+ #pragma unroll
+@@ -674,8 +676,33 @@ router_select_warp_kernel(const float* __restrict__ logits, const float* __restr
+     }
+ }
+ 
++int sm_count() {
++    static int sms[64] = {};
++    int dev = 0;
++    cudaGetDevice(&dev);
++    dev &= 63;
++    if (sms[dev] == 0) {
++        int v = 0;
++        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
++        sms[dev] = v > 0 ? v : 1;
++    }
++    return sms[dev];
++}
++
++// The gate rows' blocks of the register-cached path for `nt` tokens in groups of `group`: a prompt's table; a batch window's (at
++// most kBatchRows tokens) as many as keep the grid to about two blocks an SM, in powers of two from 8 to 64, and from 32 up to a
++// window of kRowsMinTok tokens (fewer, longer blocks measure slower there).
++int xreg_blocks(int nt, int group) {
++    if (nt > kBatchRows) return nt >= 1024 ? 1 : nt >= 512 ? 2 : nt >= 256 ? 4 : 8;
++    const int groups = (nt + group - 1) / group;
++    int blocks = 8;
++    while (blocks < 64 && groups * (blocks * 2) <= 2 * sm_count()) blocks *= 2;
++    if (nt <= kRowsMinTok && blocks < 32) blocks = 32;
++    return blocks;
++}
++
+ template <typename W>
+-void router_logits_impl(const float* x, const W* gate, int n_tokens, const RouterArgs& a, float* logits, void* stream) {
++void router_logits_impl(const float* x, const W* gate, int n_tokens, const RouterArgs& a, float* logits, int blocks_force, void* stream) {
+     if (n_tokens <= 0) return;
+     if (a.n_expert < 1 || a.n_expert > kMaxExpert || a.n_embd % 128 || a.n_embd > 4 * kMaxVec * kLogitThreads || a.k < 1 || a.k > 16 || a.k > a.n_expert)
+         throw std::invalid_argument("router: unsupported geometry");
+@@ -686,10 +713,18 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
+     const bool xreg3 = a.n_embd == 4 * 3 * kLogitThreads;
+     const bool xreg5 = a.n_embd == 4 * 5 * kLogitThreads;
+     const bool rows2_2304 = n_tokens >= 2 && a.n_embd == 2304 && a.n_expert % 2 == 0;
++    if (blocks_force > 0 && !(xreg3 || xreg5)) throw std::invalid_argument("router: the register-cached path needs n_embd 3072 or 5120");
+     for (int t0 = 0; t0 < n_tokens; t0 += kLaunchTok) {
+         const int nt = n_tokens - t0 < kLaunchTok ? n_tokens - t0 : kLaunchTok;
+-        if (nt >= kRowsMinTok && (xreg3 || xreg5)) {
+-            const int blocks_e = nt >= 1024 ? 1 : nt >= 512 ? 2 : nt >= 256 ? 4 : 8;
++        const bool xreg_ok = xreg3 || xreg5;
++        const bool fast_3072_bf16 = std::is_same_v<W, uint16_t> && a.n_embd == 3072 &&
++                                    ((nt >= 2 && a.n_expert % 4 == 0) || (nt == 1 && a.n_expert % 2 == 0));
++        // the register-cached path from a prompt's 64 tokens, and for a BF16 gate from the first token past one decode window
++        // where the packed 3072-wide kernel does not apply
++        const bool use_xreg = blocks_force > 0 ? true : blocks_force < 0 ? false
++                              : nt >= kRowsMinTok || (std::is_same_v<W, uint16_t> && nt >= kXregWindowTok && !fast_3072_bf16);
++        if (xreg_ok && use_xreg) {
++            const int blocks_e = blocks_force > 0 ? blocks_force : xreg_blocks(nt, kXregTok);
+             const int e_per_block = (a.n_expert + blocks_e - 1) / blocks_e;
+             const int gx = (a.n_expert + e_per_block - 1) / e_per_block;
+             const dim3 grid(gx, (nt + kXregTok - 1) / kXregTok);
+@@ -739,7 +774,7 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
+ }  // namespace
+ 
+ void router_logits(const float* x, const float* gate, int n_tokens, const RouterArgs& a, float* logits, void* stream) {
+-    router_logits_impl(x, gate, n_tokens, a, logits, stream);
++    router_logits_impl(x, gate, n_tokens, a, logits, 0, stream);
+ }
+ 
+ void router(const float* x, const float* gate, const float* bias, int n_tokens, const RouterArgs& a, float* logits,
+@@ -770,7 +805,12 @@ void router_logits_bf16(const float* x, const uint16_t* gate, int n_tokens, cons
+         else launch_pdl(router_logits_3072_kernel<4>, grid, block, 0, st, x, gate, logits);
+         return;
+     }
+-    router_logits_impl(x, gate, n_tokens, a, logits, stream);
++    router_logits_impl(x, gate, n_tokens, a, logits, 0, stream);
++}
++
++void router_logits_bf16_blocks(const float* x, const uint16_t* gate, int n_tokens, const RouterArgs& a, float* logits, int blocks,
++                               void* stream) {
++    router_logits_impl(x, gate, n_tokens, a, logits, blocks, stream);
+ }
+ 
+ void router_bf16(const float* x, const uint16_t* gate, const float* bias, int n_tokens, const RouterArgs& a, float* logits,
+diff --git a/tests/kernels/mmvf_wide_parity.cpp b/tests/kernels/mmvf_wide_parity.cpp
+new file mode 100644
+index 000000000..3de4775a5
+--- /dev/null
++++ b/tests/kernels/mmvf_wide_parity.cpp
+@@ -0,0 +1,269 @@
++// tests/kernels/mmvf_wide_parity.cpp - the wide-window BF16 products of a Mistral 5 batch window (the latent down and up
++// projections, the DeltaProduct decays and betas, the indexer keys' weights, and the router's gate) over every tile choice,
++// bitwise against the single-row kernel (the router: its row-at-a-time kernel, a token at a time), for the window widths a
++// batch window reaches; with --bench the time per call of each choice, cold weights.
++//   mmvf_wide_parity [--bench]
++#include "basalt/kernels/bf16_gemv.hpp"
++#include "basalt/kernels/pdl.hpp"
++#include "basalt/kernels/router.hpp"
++
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <string>
++#include <vector>
++
++namespace k = basalt::kernels;
++
++namespace {
++void ck(cudaError_t e, const char* w) {
++    if (e != cudaSuccess) {
++        std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e));
++        std::exit(2);
++    }
++}
++template <typename T>
++T* dalloc(size_t n) {
++    T* p = nullptr;
++    ck(cudaMalloc(&p, n * sizeof(T) + 256), "malloc");
++    ck(cudaMemset(p, 0, n * sizeof(T) + 256), "memset");
++    return p;
++}
++uint16_t f2bf16(float f) {
++    uint32_t u;
++    std::memcpy(&u, &f, 4);
++    return uint16_t(u >> 16);
++}
++std::vector<float> down(const float* d, size_t n) {
++    ck(cudaDeviceSynchronize(), "sync");
++    std::vector<float> h(n);
++    ck(cudaMemcpy(h.data(), d, n * 4, cudaMemcpyDeviceToHost), "down");
++    return h;
++}
++size_t ndiff(const std::vector<float>& a, const std::vector<float>& b, size_t n) {
++    size_t c = 0;
++    for (size_t i = 0; i < n; ++i) c += std::memcmp(&a[i], &b[i], 4) != 0;
++    return c;
++}
++
++struct Shape {
++    const char* name;
++    int n_in, n_out;
++    int per_window;   // calls a 64-row window makes
++};
++constexpr int kMaxTok = 128;
++const Shape kShapes[] = {{"lat_down", 3072, 768, 28}, {"lat_up", 768, 3072, 28}, {"gdp_ab", 3072, 96, 32}, {"idx_kw", 3072, 144, 8}};
++const int kToks[] = {9, 12, 16, 17, 24, 31, 32, 33, 40, 48, 56, 63, 64, 65, 100, 128};
++const int kRbs[] = {-1, 0, 8, 16, 32};
++const int kBlocks[] = {0, -1, 8, 16, 32, 64, 128};
++
++std::vector<uint16_t> bf16_weights(size_t n, unsigned seed) {
++    std::mt19937 rng(seed);
++    std::normal_distribution<float> nd(0.f, 0.05f);
++    std::vector<uint16_t> w(n);
++    for (auto& v : w) v = f2bf16(nd(rng));
++    return w;
++}
++std::vector<float> acts(size_t n, unsigned seed) {
++    std::mt19937 rng(seed);
++    std::normal_distribution<float> nd(0.f, 1.f);
++    std::vector<float> x(n);
++    for (auto& v : x) v = nd(rng);
++    return x;
++}
++
++// microsecond per call over `calls` launches that walk `copies` copies of the weights (more bytes than the L2 holds)
++template <typename F>
++double time_us(F launch, int copies) {
++    k::PdlScope pdl(true, false);
++    for (int i = 0; i < 3; ++i) launch(i % copies);
++    ck(cudaDeviceSynchronize(), "warm");
++    double best = 1e30;
++    for (int rep = 0; rep < 3; ++rep) {
++        cudaEvent_t a, b;
++        cudaEventCreate(&a);
++        cudaEventCreate(&b);
++        const int calls = copies * 2;
++        cudaEventRecord(a);
++        for (int i = 0; i < calls; ++i) launch(i % copies);
++        cudaEventRecord(b);
++        ck(cudaEventSynchronize(b), "time");
++        float ms = 0;
++        cudaEventElapsedTime(&ms, a, b);
++        best = std::min(best, (double) ms * 1e3 / calls);
++        cudaEventDestroy(a);
++        cudaEventDestroy(b);
++    }
++    return best;
++}
++}  // namespace
++
++int main(int argc, char** argv) {
++    const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
++    int bad = 0;
++    float* dx = nullptr;
++    // ---- the GEMV shapes
++    for (const Shape& s : kShapes) {
++        const auto w = bf16_weights((size_t) s.n_out * s.n_in, 11);
++        const auto x = acts((size_t) kMaxTok * s.n_in, 12);
++        uint16_t* dw = dalloc<uint16_t>(w.size());
++        dx = dalloc<float>(x.size());
++        float *dy = dalloc<float>((size_t) kMaxTok * (s.n_out + 32)), *dref = dalloc<float>((size_t) kMaxTok * s.n_out);
++        ck(cudaMemcpy(dw, w.data(), w.size() * 2, cudaMemcpyHostToDevice), "up w");
++        ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "up x");
++        for (int t = 0; t < kMaxTok; ++t)
++            k::bf16_gemv_fp32_mmvf(dx + (size_t) t * s.n_in, dw, dref + (size_t) t * s.n_out, s.n_in, s.n_out, nullptr);
++        const auto ref = down(dref, (size_t) kMaxTok * s.n_out);
++        size_t checks = 0, diffs = 0;
++        for (const int n_tok : kToks)
++            for (const int rb : kRbs) {
++                ck(cudaMemset(dy, 0, (size_t) kMaxTok * s.n_out * 4), "clr");
++                k::bf16_gemv_fp32_mmvf_multi_rb(dx, s.n_in, dw, dy, s.n_out, s.n_in, s.n_out, n_tok, rb, nullptr);
++                const auto got = down(dy, (size_t) kMaxTok * s.n_out);
++                const size_t d = ndiff(got, ref, (size_t) n_tok * s.n_out);
++                // the rows past the window stay untouched (zero)
++                size_t over = 0;
++                for (size_t i = (size_t) n_tok * s.n_out; i < got.size(); ++i) over += got[i] != 0.f;
++                checks += (size_t) n_tok * s.n_out;
++                diffs += d + over;
++                if (d || over) {
++                    std::printf("FAIL %s n_tok %d rb %d: %zu outputs differ, %zu written past the window\n", s.name, n_tok, rb, d, over);
++                    ++bad;
++                }
++            }
++        // an output row stride wider than the output (a prompt slice's call): the gaps between rows and the rows past the window stay untouched
++        size_t scheck = 0, sdiff = 0;
++        for (const int pad : {7, 32})
++            for (const int n_tok : kToks)
++                for (const int rb : kRbs) {
++                    const int64_t ldy = s.n_out + pad;
++                    const size_t total = (size_t) kMaxTok * (size_t) ldy;
++                    ck(cudaMemset(dy, 0, total * 4), "clr");
++                    k::bf16_gemv_fp32_mmvf_multi_rb(dx, s.n_in, dw, dy, ldy, s.n_in, s.n_out, n_tok, rb, nullptr);
++                    const auto got = down(dy, total);
++                    size_t d = 0;
++                    for (size_t i = 0; i < total; ++i) {
++                        const size_t t = i / (size_t) ldy, c = i % (size_t) ldy;
++                        const bool in = t < (size_t) n_tok && c < (size_t) s.n_out;
++                        d += in ? std::memcmp(&got[i], &ref[t * (size_t) s.n_out + c], 4) != 0 : got[i] != 0.f;
++                    }
++                    scheck += (size_t) n_tok * s.n_out;
++                    sdiff += d;
++                    if (d) {
++                        std::printf("FAIL %s strided n_tok %d rb %d stride %lld: %zu outputs differ or land outside the window\n", s.name, n_tok, rb,
++                                    (long long) ldy, d);
++                        ++bad;
++                    }
++                }
++        std::printf("%-8s %4d x %-4d: %zu outputs with an output row stride of n_out + 7 and n_out + 32, %zu differ or land outside the window\n",
++                    s.name, s.n_out, s.n_in, scheck, sdiff);
++        std::printf("%-8s %4d x %-4d: %zu outputs over %zu windows x %zu tile choices, %zu differ from the single-row kernel\n", s.name,
++                    s.n_out, s.n_in, checks, sizeof(kToks) / sizeof(int), sizeof(kRbs) / sizeof(int), diffs);
++        cudaFree(dw);
++        cudaFree(dx);
++        cudaFree(dy);
++        cudaFree(dref);
++    }
++    // ---- the router's BF16 gate, 512 experts x 3072 and x 5120
++    for (const int E : {3072, 5120}) {
++        constexpr int NE = 512;
++        k::RouterArgs a;
++        a.n_expert = NE;
++        a.n_embd = E;
++        a.k = 10;
++        const auto w = bf16_weights((size_t) NE * E, 21);
++        const auto x = acts((size_t) kMaxTok * E, 22);
++        uint16_t* dw = dalloc<uint16_t>(w.size());
++        dx = dalloc<float>(x.size());
++        float *dl = dalloc<float>((size_t) kMaxTok * NE), *dref = dalloc<float>((size_t) kMaxTok * NE);
++        ck(cudaMemcpy(dw, w.data(), w.size() * 2, cudaMemcpyHostToDevice), "up w");
++        ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "up x");
++        for (int t = 0; t < kMaxTok; ++t) k::router_logits_bf16(dx + (size_t) t * E, dw, 1, a, dref + (size_t) t * NE, nullptr);
++        const auto ref = down(dref, (size_t) kMaxTok * NE);
++        size_t checks = 0, diffs = 0;
++        for (const int n_tok : kToks)
++            for (const int blocks : kBlocks) {
++                ck(cudaMemset(dl, 0, (size_t) kMaxTok * NE * 4), "clr");
++                k::router_logits_bf16_blocks(dx, dw, n_tok, a, dl, blocks, nullptr);
++                const auto got = down(dl, (size_t) kMaxTok * NE);
++                const size_t d = ndiff(got, ref, (size_t) n_tok * NE);
++                checks += (size_t) n_tok * NE;
++                diffs += d;
++                if (d) {
++                    std::printf("FAIL router n_tok %d blocks %d: %zu logits differ\n", n_tok, blocks, d);
++                    ++bad;
++                }
++            }
++        std::printf("router   %4d x %-4d: %zu logits over %zu windows x %zu block counts, %zu differ from the row-at-a-time kernel\n", NE, E,
++                    checks, sizeof(kToks) / sizeof(int), sizeof(kBlocks) / sizeof(int), diffs);
++        cudaFree(dw);
++        cudaFree(dx);
++        cudaFree(dl);
++        cudaFree(dref);
++    }
++    if (bad) {
++        std::printf("mmvf_wide_parity: %d FAILED\n", bad);
++        return 1;
++    }
++    if (bench) {
++        // cold weights: copies of each matrix walk more than the L2's bytes
++        std::printf("\ntime per call in us, weights cold (PDL scope), the tile choices of each product at each window width\n");
++        double saved_ms = 0, saved32_ms = 0;
++        for (int which = 0; which < 5; ++which) {
++            const bool router = which == 4;
++            const Shape s = router ? Shape{"router", 3072, 512, 28} : kShapes[which];
++            const size_t wbytes = (size_t) s.n_out * s.n_in * 2;
++            const int copies = (int) std::max<size_t>(8, ((size_t) 200 << 20) / wbytes);
++            std::vector<uint16_t*> dws;
++            const auto w = bf16_weights((size_t) s.n_out * s.n_in, 31);
++            for (int c = 0; c < copies; ++c) {
++                dws.push_back(dalloc<uint16_t>(w.size()));
++                ck(cudaMemcpy(dws.back(), w.data(), wbytes, cudaMemcpyHostToDevice), "up w");
++            }
++            const auto x = acts((size_t) kMaxTok * s.n_in, 32);
++            float* bx = dalloc<float>(x.size());
++            ck(cudaMemcpy(bx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "up x");
++            float* by = dalloc<float>((size_t) kMaxTok * std::max(s.n_out, 512));
++            k::RouterArgs a;
++            a.n_expert = 512;
++            a.n_embd = 3072;
++            a.k = 10;
++            for (const int m : {9, 12, 16, 17, 24, 32, 48, 64}) {
++                double base = 0, best = 1e30, shipped = 0;
++                int best_v = 0;
++                std::printf("%-8s %4d x %-4d M=%2d:", s.name, s.n_out, s.n_in, m);
++                const std::vector<int>& vs = router ? std::vector<int>(std::begin(kBlocks), std::end(kBlocks)) : std::vector<int>(std::begin(kRbs), std::end(kRbs));
++                for (const int v : vs) {
++                    const double us = time_us(
++                        [&](int c) {
++                            if (router) k::router_logits_bf16_blocks(bx, dws[c], m, a, by, v, nullptr);
++                            else k::bf16_gemv_fp32_mmvf_multi_rb(bx, s.n_in, dws[c], by, s.n_out, s.n_in, s.n_out, m, v, nullptr);
++                        },
++                        copies);
++                    const char* label = router ? (v == 0 ? "default" : v < 0 ? "row" : "xreg") : (v == -1 ? "auto" : v == 0 ? "tiled" : "xs");
++                    std::printf("  %s%s%s %.1f", label, (router ? v > 0 : v > 0) ? std::to_string(v).c_str() : "", "", us);
++                    // the old choice: the router's row-at-a-time kernel (the 8-block register-cached one from 64 tokens), the tiled GEMV
++                    if (router ? v == (m >= 64 ? 8 : -1) : v == 0) base = us;
++                    if (router ? v == 0 : v == -1) shipped = us;
++                    if (us < best) best = us, best_v = v;
++                }
++                std::printf("   | old %.1f shipped %.1f (%+.0f%%) best %.1f (%+.0f%%, choice %d)\n", base, shipped, 100.0 * (shipped / base - 1.0), best,
++                            100.0 * (best / base - 1.0), best_v);
++                if (m == 64) saved_ms += (base - shipped) * s.per_window / 1e3;
++                if (m == 32) saved32_ms += (base - shipped) * s.per_window / 1e3;
++            }
++            for (auto p : dws) cudaFree(p);
++            cudaFree(bx);
++            cudaFree(by);
++        }
++        std::printf("\nsaved per window with the shipped choices: %.3f ms at 64 rows, %.3f ms at 32 rows (calls per window: lat_down 28, "
++                    "lat_up 28, gdp_ab 32, idx_kw 8, router 28)\n", saved_ms, saved32_ms);
++    }
++    std::printf("mmvf_wide_parity: all passed\n");
++    return 0;
++}

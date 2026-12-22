@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Noir-Lime <Noir-Lime@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:31:58 +0100
+Subject: [PATCH 27/44] pr#3324: mistral5: store a batch window's cache rows in
+ one launch a layer, and keep a one-row window's state in place (@Noir-Lime)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/models/mistral5/session.cpp          | 3 +++
+ src/models/mistral5/session_batch.cpp    | 5 ++++-
+ src/models/mistral5/session_forward.cpp  | 3 ++-
+ src/models/mistral5/session_internal.hpp | 1 +
+ 4 files changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/src/models/mistral5/session.cpp b/src/models/mistral5/session.cpp
+index 66a2cf2a3..4ce1cfe7d 100644
+--- a/src/models/mistral5/session.cpp
++++ b/src/models/mistral5/session.cpp
+@@ -502,6 +502,8 @@ bool Session::settle(int64_t pos, std::string& err) {
+         }
+     } else if (n < win_rows_) {
+         gdp_commit(rec_conv_, rec_ab_, gs_, g_.gdp_layers(), n, gs, stream_);
++    } else if (win_inplace_) {
++        // The one-row window updated gs_ in place; gs_win_ was not written.
+     } else if (graphs_.empty()) {
+         // Batch windows read both addresses from the segment table staged each time.
+         // Once a solo graph captures them the two buffers must stay in their roles.
+@@ -524,6 +526,7 @@ bool Session::settle(int64_t pos, std::string& err) {
+     }
+     win_pos_ = pos;
+     win_rows_ = 0;
++    win_inplace_ = false;
+     return true;
+ }
+ 
+diff --git a/src/models/mistral5/session_batch.cpp b/src/models/mistral5/session_batch.cpp
+index 66645d9ea..3b722acb4 100644
+--- a/src/models/mistral5/session_batch.cpp
++++ b/src/models/mistral5/session_batch.cpp
+@@ -89,7 +89,9 @@ void Session::stage_row_kv(int slot, bool mtp) {
+     GdpSeg* gs = b.gseg_h + (size_t) slot * basalt::kernels::kWindowSegsMax;
+     for (size_t i = 0; i < segs_.size(); ++i) {
+         const Session& t = *segs_[i].s;
+-        gs[i] = GdpSeg{t.gconv_, t.rec_in_, t.rec_conv_, t.rec_ab_, t.gs_, t.gs_win_, segs_[i].row0, segs_[i].rows};
++        // a one-row segment cannot be rolled back (the next call keeps its row), so its scan updates the kept state in place
++        gs[i] = GdpSeg{t.gconv_, t.rec_in_, t.rec_conv_, t.rec_ab_, t.gs_, segs_[i].rows == 1 ? t.gs_ : t.gs_win_, segs_[i].row0,
++                       segs_[i].rows};
+     }
+     cudaMemcpyAsync(b.gseg, gs, segs_.size() * sizeof(GdpSeg), cudaMemcpyHostToDevice, stream_);
+ }
+@@ -119,6 +121,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
+     hist_.insert(hist_.end(), r.tokens, r.tokens + r.n_tokens);
+     win_pos_ = r.pos;
+     win_rows_ = sg.rows;
++    win_inplace_ = sg.rows == 1;
+     win_row0_ = sg.row0;
+     win_tok_.assign(r.tokens, r.tokens + r.n_tokens);
+     lookups_ += (int64_t) sg.rows * g_.n_used * g_.n_moe;
+diff --git a/src/models/mistral5/session_forward.cpp b/src/models/mistral5/session_forward.cpp
+index a6b7ed629..e12bfb2b2 100644
+--- a/src/models/mistral5/session_forward.cpp
++++ b/src/models/mistral5/session_forward.cpp
+@@ -96,6 +96,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
+     ex->end_window(rows, stream_);
+     win_pos_ = pos0;
+     win_rows_ = rows;
++    win_inplace_ = rows == 1;
+     win_row0_ = 0;
+     win_tok_.assign(tokens ? tokens : nullptr, tokens ? tokens + rows : nullptr);
+     if (!tokens) win_tok_.assign((size_t) rows, g_.img_token);
+@@ -184,7 +185,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
+             float* conv = rec_conv_ + (size_t) b.state * stride * cc;
+             // the records keep the inputs and the prepared rows
+             gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, conv, in, ab, abw, b.gdp.a_log, b.gdp.dt_bias, stream_);
+-            gdp_scan(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);
++            gdp_scan(conv, ab, abw, st, rows == 1 ? st : gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);   // one row: in place
+         }
+     } else {
+         gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
+diff --git a/src/models/mistral5/session_internal.hpp b/src/models/mistral5/session_internal.hpp
+index ff2b64115..4efb267e3 100644
+--- a/src/models/mistral5/session_internal.hpp
++++ b/src/models/mistral5/session_internal.hpp
+@@ -310,6 +310,7 @@ private:
+     float* h_last_ = nullptr;                // [E] the previous state, immediately before tap_
+     int64_t win_pos_ = 0;                    // the last window's first position and rows (0 rows: settled)
+     int win_rows_ = 0;
++    bool win_inplace_ = false;   // the window's one row updated the kept states in place: settle has nothing to copy
+     int win_row0_ = 0;                       // its first row in the window it shared with other sessions
+     std::vector<int32_t> win_tok_;           // its tokens
+     int64_t mtp_next_ = 0;                   // the MTP caches hold earlier positions, h_last_ holds this row

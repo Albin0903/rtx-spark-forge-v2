@@ -76,7 +76,7 @@ class Engine:
         env = {**os.environ, **dict(pair.split("=", 1) for pair in extra)}
         if trace:
             probe_dir = ROOT / "tools/gputrace"
-            env.update(CUDA_INJECTION64_PATH=str(probe_dir / "gputrace.dll"), GPUTRACE_OUT=str(out),
+            env.update(CUDA_INJECTION64_PATH=str(probe_dir / "gputrace.dll"), GPUTRACE_OUT=str(out.resolve()),
                        PATH=f"{probe_dir}{os.pathsep}{env.get('PATH', '')}")   # CUPTI's library is beside the probe
         command = [str(root / "bin/basalt.exe"), "serve", "--config", str(written)] + (
             ["--python", python] if python and not (root / ".venv").exists() else [])   # Basalt finds its own .venv
@@ -100,7 +100,18 @@ class Engine:
         time.sleep(3)   # the driver gives the memory back
 
 
-def play(engine: Engine, clients: list[int], tokens: int, prompt: int) -> list[dict]:
+class Remote:
+    """A server someone else started (another engine): measured the same way, never stopped."""
+
+    def __init__(self, url: str, alias: str | None = None):
+        self.url = url.rstrip("/")
+        self.alias = alias or http(self.url + "/v1/models", timeout=10)["data"][0]["id"]
+
+    def stop(self) -> None:
+        pass
+
+
+def play(engine: Engine | Remote, clients: list[int], tokens: int, prompt: int) -> list[dict]:
     chat(engine.url, engine.alias, "Say hi.", 24)
     chat(engine.url, engine.alias, filler(2048, 3) + "\nReply with one word.", 1)
     legs = []
@@ -171,8 +182,9 @@ def report(base: Path, legs: list[dict], top: int) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("model", choices=sorted(p.stem for p in (ROOT / "profiles").glob("*.json")))
-    parser.add_argument("--engine", type=Path, action="append", required=True, help="a Basalt directory (bin/basalt.exe); give two to compare")
-    parser.add_argument("--models-root", type=Path, required=True)
+    parser.add_argument("--engine", type=Path, action="append", default=[], help="a Basalt directory (bin/basalt.exe); give two to compare")
+    parser.add_argument("--url", help="measure a server that is already running (any OpenAI-compatible engine) instead of --engine")
+    parser.add_argument("--models-root", type=Path)
     parser.add_argument("--python", help="the interpreter of an engine without its own .venv (uv sync)")
     parser.add_argument("--clients", type=int, nargs="+", default=[1, 4])
     parser.add_argument("--tokens", type=int, default=256)
@@ -182,8 +194,16 @@ def main() -> int:
     parser.add_argument("--top", type=int, default=24)
     parser.add_argument("--out", type=Path, default=ROOT / "travail")
     args = parser.parse_args()
-    if len(args.engine) > 2:
-        parser.error("one or two engines")
+    if args.url:
+        if args.engine or args.trace:
+            parser.error("--url measures one running server, without --engine or --trace")
+        legs = play(Remote(args.url), args.clients, args.tokens, args.prompt)
+        print("  ".join(f"{leg['leg']}: {leg['tok_s']:.1f}" for leg in legs))
+        args.out.mkdir(parents=True, exist_ok=True)
+        (args.out / f"{args.model}-url.json").write_text(json.dumps({"url": args.url, "legs": legs}, indent=1), encoding="utf-8")
+        return 0
+    if not 1 <= len(args.engine) <= 2 or not args.models_root:
+        parser.error("one or two --engine with --models-root, or --url")
     order = [0] if len(args.engine) == 1 else [0, 1] if args.trace else [0, 1, 1, 0]
     runs: list[list[dict]] = [[] for _ in args.engine]
     result: dict = {"model": args.model, "engines": [str(e) for e in args.engine], "runs": []}

@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="A local LLM server for NVIDIA RTX Spark laptops (N1X) under Windows 11 ARM64." />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <title>RTX Spark Forge</title>
+    <script>
+      try {
+        if (localStorage.getItem("forge-theme") === "light") document.documentElement.classList.remove("dark");
+      } catch {}
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

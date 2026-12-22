@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xyehya <xyehya@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 02:13:25 +0200
+Subject: [PATCH 16/44] qwen4exp: the lazy state commit runs on every SM
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 9e686d1da7f3e9724c986b4c633b7968d7673685)
+---
+ src/models/qwen4exp/decode/verify/record_moe.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/models/qwen4exp/decode/verify/record_moe.cpp b/src/models/qwen4exp/decode/verify/record_moe.cpp
+index cb18bc151..df4cbe095 100644
+--- a/src/models/qwen4exp/decode/verify/record_moe.cpp
++++ b/src/models/qwen4exp/decode/verify/record_moe.cpp
+@@ -226,7 +226,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
+             }
+             cudaEventRecord(v_.lz_fork_, cs);
+             cudaStreamWaitEvent(v_.lz_s_, v_.lz_fork_, 0);
+-            const int lz_blocks = std::max(1, v_.fin_blocks_ / 2);
++            const int lz_blocks = std::max(1, v_.fin_blocks_);
+             gdn_commit_lazy(lazy_args, v_.commit_ctl_,
+                             lazy_layer(l + 1) ? (int) (gdn_idx[(size_t) (l + 1)] - gdn_first) : 0,
+                             v_.dm_->tags ? v_.dm_->cseen : nullptr, ring, v_.lz_s_, lz_blocks, &pf,

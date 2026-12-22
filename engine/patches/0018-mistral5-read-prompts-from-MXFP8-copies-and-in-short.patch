@@ -1,0 +1,452 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 10:25:56 +0100
+Subject: [PATCH 18/44] mistral5: read prompts from MXFP8 copies, and in
+ shorter chunks beside other slots
+
+A pack with IQ4_NL dense matrices writes faster and reads slower. tools/convert/read_copies_attach.py adds the MXFP8 form of
+its dense matrices from the released pack; prompt chunks use it, decode windows keep the light form. A read beside other slots
+goes in chunks of 8192 rows, so the slots that write wait less.
+
+RTX Spark N1X, Windows: a 16K prompt 3425 -> 4580 tok/s, the writers' longest silence during a 32K read 4.9 -> 1.9 s.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ docs/model-file/mistral5.md              | 15 ++++
+ src/models/mistral5/memory_plan.cpp      |  1 +
+ src/models/mistral5/model.cpp            | 17 +++++
+ src/models/mistral5/model.hpp            |  3 +
+ src/models/mistral5/pack.cpp             | 21 ++++++
+ src/models/mistral5/pack.hpp             |  3 +
+ src/models/mistral5/prompt.cpp           |  6 +-
+ src/models/mistral5/session_forward.cpp  | 14 ++--
+ src/models/mistral5/session_internal.hpp |  9 +--
+ tools/convert/read_copies_attach.py      | 96 ++++++++++++++++++++++++
+ tools/convert/test_read_copies_attach.py | 75 ++++++++++++++++++
+ 11 files changed, 246 insertions(+), 14 deletions(-)
+ create mode 100644 tools/convert/read_copies_attach.py
+ create mode 100644 tools/convert/test_read_copies_attach.py
+
+diff --git a/docs/model-file/mistral5.md b/docs/model-file/mistral5.md
+index 9bd517645..23392335c 100644
+--- a/docs/model-file/mistral5.md
++++ b/docs/model-file/mistral5.md
+@@ -46,6 +46,21 @@ The projection rows above are MXFP8 in the default pack. A dense-format option r
+ output head, with the selected GGML type. An MXFP8 drafter screens the head with a 2-bit copy made at load; a non-MXFP8
+ draft head scores the whole vocabulary, and `--draft-vocab` requires an MXFP8 head. The main model verifies either way.
+ 
++## MXFP8 copies for prompt reading
++
++A pack whose dense projections are lighter than MXFP8 (IQ4_NL) writes faster: a decode step reads fewer bytes. A prompt chunk
++reads each matrix once for thousands of rows, so there the arithmetic counts, and the MXFP8 products on the FP8 tensor
++cores are the fastest. `tools/convert/read_copies_attach.py` gives such a pack both:
++
++```sh
++python3 tools/convert/read_copies_attach.py LIGHT.basalt --from Mistral-5-Nano-Preview-MXFP4.basalt --undo-dir undo
++python3 tools/convert/read_copies_attach.py LIGHT.basalt --undo-dir undo --roll-back
++```
++
++It adds the section `read_copies` (158 matrices, 3.14 GiB: every dense MXFP8 matrix of the released pack except the output head)
++and `meta.read_copies.tensors`. Prompt chunks read the copies; decode windows, and an engine without this support, read the
++pack's own matrices. The copies' memory counts as weights in the plan.
++
+ ## Sections
+ 
+ - `experts`, `experts.layout`: the routed experts of the 28 MoE layers and of the MTP block (last), 512 to a layer, one MXFP4
+diff --git a/src/models/mistral5/memory_plan.cpp b/src/models/mistral5/memory_plan.cpp
+index 4dcd6ac86..3b64914ea 100644
+--- a/src/models/mistral5/memory_plan.cpp
++++ b/src/models/mistral5/memory_plan.cpp
+@@ -43,6 +43,7 @@ struct Dense {
+             return;
+         }
+         bytes += core::cuda_malloc_bytes(t->bytes);
++        if (const TensorRef* r = pk.find(name + kReadCopy)) bytes += core::cuda_malloc_bytes(r->bytes);
+     }
+     void ports(const std::string& b, const char* port) {
+         for (const char* k : {"_read", "_write", "_retain"}) add(b + port + k);
+diff --git a/src/models/mistral5/model.cpp b/src/models/mistral5/model.cpp
+index 563801e2c..d6e6a844a 100644
+--- a/src/models/mistral5/model.cpp
++++ b/src/models/mistral5/model.cpp
+@@ -287,6 +287,23 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
+     reads.add(it);
+     m = {static_cast<const uint8_t*>(p), rows, K, t->type};
+     weight_bytes_ += t->bytes;
++    if (const TensorRef* r = pack_.find(name + kReadCopy)) {   // the prompt path's own MXFP8 copy
++        if (r->type != kTypeMxfp8 || K % 128 || r->bytes != mx8_bytes(kTypeMxfp8, rows, K)) {
++            err = r->name + " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]";
++            return false;
++        }
++        void* c = device_buf(r->bytes);
++        if (!c) {
++            err = "out of device memory loading " + r->name;
++            return false;
++        }
++        it.off = r->offset;
++        it.bytes = r->bytes;
++        it.dev = c;
++        reads.add(it);
++        m.read = static_cast<const uint8_t*>(c);
++        weight_bytes_ += r->bytes;
++    }
+     return true;
+ }
+ 
+diff --git a/src/models/mistral5/model.hpp b/src/models/mistral5/model.hpp
+index e829c4434..1cadafd23 100644
+--- a/src/models/mistral5/model.hpp
++++ b/src/models/mistral5/model.hpp
+@@ -39,6 +39,9 @@ struct Mx8 {
+     int64_t rows = 0, K = 0;
+     int type = 46;         // the weights' ggml type: MXFP8, or IQ4_NL / Q8_0 / Q6_K
+     bool paired = false;
++    const uint8_t* read = nullptr;   ///< the same matrix in MXFP8 for the prompt path (null: `w` serves both)
++    /// The matrix as a prompt chunk multiplies it.
++    Mx8 prompt() const { return read ? Mx8{read, rows, K, 46} : *this; }
+ };
+ /// A BF16 matrix [rows][K] on the card.
+ struct Bf16 {
+diff --git a/src/models/mistral5/pack.cpp b/src/models/mistral5/pack.cpp
+index d20e0b8ac..a13a0c4ed 100644
+--- a/src/models/mistral5/pack.cpp
++++ b/src/models/mistral5/pack.cpp
+@@ -139,6 +139,27 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
+         p.tensors.emplace(name, std::move(r));
+     }
+ 
++    // MXFP8 copies of dense matrices in another format, for the prompt path (tools/convert/read_copies_attach.py)
++    const Json* copies = meta.get("read_copies");
++    const core::ModelFile::Section* room = p.file.find("read_copies");
++    if (const Json* list = copies && room ? copies->get("tensors") : nullptr; list && list->is_object()) {
++        for (const auto& [name, t] : list->members) {
++            TensorRef r;
++            r.name = name + kReadCopy;
++            r.type = t.get("type_id") ? (int) t.get("type_id")->num() : 0;
++            if (const Json* sh = t.get("shape"))
++                for (const Json& dd : sh->items) r.shape.push_back(dd.u64());
++            r.bytes = t.get("bytes") ? (uint64_t) t.get("bytes")->num() : 0;
++            const uint64_t at = t.get("offset") ? t.get("offset")->u64() : UINT64_MAX;
++            if (at > room->bytes || r.bytes > room->bytes - at) {
++                err = path + ": " + r.name + " runs past its section";
++                return false;
++            }
++            r.offset = room->offset + at;
++            p.tensors.emplace(r.name, std::move(r));
++        }
++    }
++
+     p.experts_range = p.file.range("experts");
+     std::vector<uint8_t> text;
+     if (!p.file.read("experts.layout", text, err)) return false;
+diff --git a/src/models/mistral5/pack.hpp b/src/models/mistral5/pack.hpp
+index 67d96a5a3..052ce4eba 100644
+--- a/src/models/mistral5/pack.hpp
++++ b/src/models/mistral5/pack.hpp
+@@ -67,6 +67,9 @@ struct TensorRef {
+     uint64_t bytes = 0;
+ };
+ 
++/// `<name>.read`: the MXFP8 copy of a dense matrix `<name>` of another format, which the prompt path multiplies in its place.
++inline constexpr const char* kReadCopy = ".read";
++
+ struct ExpertLayer {
+     int gu_type = 0, d_type = 0;
+     uint64_t offset = 0, blob_bytes = 0;   ///< offset inside the experts section
+diff --git a/src/models/mistral5/prompt.cpp b/src/models/mistral5/prompt.cpp
+index 221c85ec5..bf1e5beda 100644
+--- a/src/models/mistral5/prompt.cpp
++++ b/src/models/mistral5/prompt.cpp
+@@ -62,7 +62,9 @@ size_t input_bytes(const Geometry& g, int64_t rows, bool share, bool generic = f
+ 
+ bool PromptPath::generic_dense(const Pack& pack) {
+     for (const auto& entry : pack.tensors)
+-        if (entry.second.type != kTypeF32 && entry.second.type != kTypeBF16 && entry.second.type != kTypeMxfp8) return true;
++        if (entry.second.type != kTypeF32 && entry.second.type != kTypeBF16 && entry.second.type != kTypeMxfp8 &&
++            entry.first != "output" && !pack.find(entry.first + kReadCopy))   // no prompt chunk multiplies the head
++            return true;
+     return false;
+ }
+ 
+@@ -713,7 +715,7 @@ void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStrea
+ void PromptPath::gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, float* proj, float* ab, int64_t ld,
+                            cudaStream_t st) {
+     // The decay records can reuse the MXFP8 planes once the input projection has read them.
+-    mx8_planes(g.in, xa + rows * g.in.K, rows, proj, st);
++    mx8_planes(g.in.prompt(), xa + rows * g.in.K, rows, proj, st);
+     gemm_xb(g.ab.w, g.ab.rows, g.ab.K, xa, rows, ab, ld, false, st);
+ }
+ 
+diff --git a/src/models/mistral5/session_forward.cpp b/src/models/mistral5/session_forward.cpp
+index cdefe044a..a6b7ed629 100644
+--- a/src/models/mistral5/session_forward.cpp
++++ b/src/models/mistral5/session_forward.cpp
+@@ -104,7 +104,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
+ 
+ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y) {
+     if (w.prompt_rows(rows)) {   // a prompt chunk: the tensor cores
+-        prompt_->mx8(m, x, rows, y, stream_);
++        prompt_->mx8(m.prompt(), x, rows, y, stream_);
+         return;
+     }
+     if (m.type == 8 && rows > 8) {   // native_q8_0_mmvq takes at most 8 columns a call
+@@ -163,7 +163,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
+     const int stride = rows > kRows ? kSoloRows : kRows;
+     float* ab = window && !batch ? rec_ab_ + (size_t) b.state * stride * abw : w.ab;
+     const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();   // a prompt slice's rows keep their inner products after the decays
+-    if (w.prompt_rows(rows) && b.gdp.in.type == 46) {
++    if (w.prompt_rows(rows) && b.gdp.in.prompt().type == 46) {
+         prompt_->gdp_input(b.gdp, reinterpret_cast<const uint16_t*>(w.xa), rows, w.proj, ab, lab, stream_);
+     } else {
+         mx8(w, b.gdp.in, xq ? nullptr : w.xa, rows, w.proj);
+@@ -192,7 +192,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
+         gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
+     }
+     const bool chunk = w.prompt_rows(rows);
+-    const bool mx_chunk = chunk && b.gdp.out.type == 46;
++    const bool mx_chunk = chunk && b.gdp.out.prompt().type == 46;
+     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, mx_chunk ? nullptr : (chunk ? w.go : nullptr),
+                   mx_chunk ? prompt_->input_planes() : (chunk ? nullptr : w.xq),
+                   mx_chunk ? GdpCodes::MXFP8 : GdpCodes::Q8_1, stream_);
+@@ -432,12 +432,12 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
+         if (xq) {
+             step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
+             window_mlp(w, up, down, rows, true);
+-        } else if (up.type == 46 && down.type == 46) {
++        } else if (up.prompt().type == 46 && down.prompt().type == 46) {
+             step({b.ffn.read, b.ffn_norm, nullptr, nullptr, prompt_->input_planes()}, {}, 1);
+-            prompt_->mlp(up, down, rows, w.upd, stream_);
++            prompt_->mlp(up.prompt(), down.prompt(), rows, w.upd, stream_);
+         } else {
+             step({b.ffn.read, b.ffn_norm, w.xf, nullptr}, {}, 1);
+-            prompt_->mlp(up, down, rows, w.upd, stream_, w.xf);
++            prompt_->mlp(up.prompt(), down.prompt(), rows, w.upd, stream_, w.xf);
+         }
+     };
+     const auto& blocks = m_.blocks();
+@@ -463,7 +463,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
+             moe_finish(w, b.moe, rows, true, w.routed, &warm);
+         };
+         StreamRead attn{b.attn.read, b.attn_norm, w.xa, xq};
+-        if (!fork && b.b.kind == Kind::Gdp && b.gdp.in.type == 46) {
++        if (!fork && b.b.kind == Kind::Gdp && b.gdp.in.prompt().type == 46) {
+             // Both projections read after the routed branch has used the prompt's own input planes.
+             // The BF16 rows and the MXFP8 planes (33 bytes per 32 values) fit in the FP32 rows.
+             attn.out = nullptr;
+diff --git a/src/models/mistral5/session_internal.hpp b/src/models/mistral5/session_internal.hpp
+index 5659a108c..ff2b64115 100644
+--- a/src/models/mistral5/session_internal.hpp
++++ b/src/models/mistral5/session_internal.hpp
+@@ -9,7 +9,6 @@
+ // the next call, whose position says how many rows were kept, moves the kept state on by those rows (settle).
+ #pragma once
+ 
+-#include "basalt/core/diag.hpp"
+ #include "basalt/core/graph.hpp"
+ #include "basalt/core/head_draws.hpp"
+ #include "basalt/core/pooled_kv.hpp"
+@@ -31,9 +30,9 @@
+ namespace basalt::models::mistral5 {
+ 
+ constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
+-/// The canonical prompt grid with other slots running (prefill_window_rows): a read's chunks end at multiples of it, the
+-/// prompt path's widest chunk (PromptPath::kMaxChunk), so a prompt's chunks are the same alone and beside other slots.
+-constexpr int kGridRows = 16384;
++/// A read's chunk with no other slot running, the prompt path's widest (PromptPath::kMaxChunk), and with some
++/// (prefill_window_rows): the others wait for a chunk to end, so half of it halves their silence at the same total speed.
++constexpr int kGridRows = 16384, kBetweenRows = 8192;
+ 
+ /// The forward's scratch for `R` rows (a decode window's, or a prompt slice's).
+ struct Work {
+@@ -197,7 +196,7 @@ public:
+     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+     /// With other slots: a read's chunks on the grid, each read on the serving thread between their rounds (never beside
+     /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
+-    int prefill_window_rows() const override { return m_.slots() > 1 ? (int) basalt::core::exp_flag("m5_between_rows", kGridRows) : 0; }
++    int prefill_window_rows() const override { return m_.slots() > 1 ? kBetweenRows : 0; }
+     /// With no other slot running nobody waits for a chunk to end: the widest one.
+     int prefill_alone_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
+     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
+diff --git a/tools/convert/read_copies_attach.py b/tools/convert/read_copies_attach.py
+new file mode 100644
+index 000000000..8fcd1f73b
+--- /dev/null
++++ b/tools/convert/read_copies_attach.py
+@@ -0,0 +1,96 @@
++"""PACK.basalt --from MXFP8_PACK.basalt --undo-dir DIR: a Mistral 5 pack whose dense matrices are IQ4_NL (or Q8_0, Q6_K) gains the
++MXFP8 rows of the same matrices, which the engine multiplies while it reads a prompt.
++
++The light format is the faster one to write with, since a token costs one pass over the weights; a prompt chunk costs one
++pass for thousands of rows, and there the FP8 tensor cores are faster and the released values more exact.  The copies are
++the other pack's bytes as they are, in a section of their own (`read_copies`), with their types, shapes and places in
++meta.read_copies.  The head is left out: no prompt chunk multiplies it.  An engine that does not know the section runs the
++pack as before, and --roll-back restores the file bit for bit.
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import sys
++from pathlib import Path
++
++sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
++from dflash2_attach import staged_file  # noqa: E402
++from model_file import ModelFile, append_section, undo_append  # noqa: E402
++
++SECTION = "read_copies"
++F32, BF16, MXFP8 = 0, 30, 46
++
++
++def die(msg: str):
++    raise SystemExit(f"convert: {msg}")
++
++
++def wanted(tensors: dict, source: dict) -> dict[str, dict]:
++    """The dense matrices of `tensors` in another format than MXFP8, each with its MXFP8 record of `source`."""
++    out = {}
++    for name, t in tensors.items():
++        if t["type_id"] in (F32, BF16, MXFP8) or name == "output":
++            continue
++        s = source.get(name)
++        if s is None or s["type_id"] != MXFP8 or s["shape"] != t["shape"]:
++            die(f"the source pack has no MXFP8 {name} of shape {t['shape']}")
++        out[name] = s
++    return out
++
++
++def add_read_copies(pack: Path, source: Path, undo_dir: str) -> None:
++    m, src = ModelFile(str(pack)), ModelFile(str(source))
++    meta, other = json.loads(m.read("meta")), json.loads(src.read("meta"))
++    for path, record in ((pack, meta), (source, other)):
++        if record.get("arch") != "mistral5":
++            die(f"{path} is no mistral5 pack")
++    if SECTION in m.names():
++        die(f"{pack} has its read copies already")
++    names = wanted(meta["tensors"], other["tensors"])
++    if not names:
++        die(f"every dense matrix of {pack} is MXFP8 already")
++    path, base, _ = src.at("gguf")
++    records, at = {}, 0
++    with staged_file(pack.parent, ".read-copies-") as tmp:
++        with open(path, "rb") as f:
++            for name, t in names.items():
++                f.seek(base + t["offset"])
++                blob = f.read(t["bytes"])
++                if len(blob) != t["bytes"]:
++                    die(f"{source}: {name} is cut short")
++                pad = -at % 256
++                tmp.write(b"\0" * pad + blob)
++                records[name] = {"type_id": MXFP8, "shape": t["shape"], "offset": at + pad, "bytes": t["bytes"]}
++                at += pad + t["bytes"]
++        tmp.close()
++        meta["read_copies"] = {"section": SECTION, "bytes": at, "tensors": records}
++        try:
++            append_section(str(pack), SECTION, tmp.name, json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
++                           undo_dir)
++        except (ValueError, FileExistsError) as e:
++            die(str(e))
++    m = ModelFile(str(pack))
++    if not m.verify(SECTION) or not m.verify("meta"):
++        die(f"{pack}: the new sections do not read back as written; --roll-back puts the file back")
++    print(f"done: {len(records)} matrices, {at / 2**30:.2f} GiB; {pack} is {pack.stat().st_size} bytes")
++
++
++def main() -> None:
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("pack", type=Path)
++    parser.add_argument("--from", dest="source", type=Path, metavar="PACK", help="the same model's pack with MXFP8 dense matrices")
++    parser.add_argument("--undo-dir", required=True, help="where the file's old header and tail are kept")
++    parser.add_argument("--roll-back", action="store_true", help="take the copies out again")
++    a = parser.parse_args()
++    if a.roll_back == bool(a.source):
++        parser.error("give --from PACK or --roll-back")
++    if a.roll_back:
++        undo_append(str(a.pack), a.undo_dir)
++        print(f"done: {a.pack} is {a.pack.stat().st_size} bytes, as before")
++    else:
++        add_read_copies(a.pack, a.source, a.undo_dir)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/convert/test_read_copies_attach.py b/tools/convert/test_read_copies_attach.py
+new file mode 100644
+index 000000000..cddbc967c
+--- /dev/null
++++ b/tools/convert/test_read_copies_attach.py
+@@ -0,0 +1,75 @@
++"""The MXFP8 copies of one synthetic mistral5 pack join another: the record, the bytes, the refusals, roll-back."""
++import json
++import random
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
++import read_copies_attach as R  # noqa: E402
++from model_file import ModelFile, ModelWriter, undo_append  # noqa: E402
++
++IQ4_NL = 20
++
++
++def blob(name: str, n: int) -> bytes:
++    return random.Random(name).randbytes(n)
++
++
++def write_pack(path: Path, dense: int, shape=(128, 16), arch="mistral5") -> None:
++    names = {"output": dense, "blk.0.ffn_up": dense, "blk.0.ffn_down": dense, "blk.0.ffn_norm": R.F32, "blk.0.moe_router": R.BF16}
++    data, tensors = b"", {}
++    for name, kind in names.items():
++        raw = blob(f"{name}.{kind}", 2112 if kind == R.MXFP8 else 1152)
++        tensors[name] = {"type_id": kind, "shape": list(shape), "offset": len(data), "bytes": len(raw)}
++        data += raw
++    w = ModelWriter(str(path))
++    w.add_bytes("gguf", data)
++    w.add_bytes("meta", json.dumps({"arch": arch, "tensors": tensors}).encode())
++    w.close()
++
++
++class ReadCopiesTest(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.t = Path(self.tmp.name)
++        self.pack, self.source, self.undo = self.t / "light.basalt", self.t / "mxfp8.basalt", self.t / "undo"
++        write_pack(self.pack, IQ4_NL)
++        write_pack(self.source, R.MXFP8)
++
++    def tearDown(self):
++        self.tmp.cleanup()
++
++    def test_the_copies_are_the_source_bytes_and_roll_back_restores_the_file(self):
++        before = self.pack.read_bytes()
++        R.add_read_copies(self.pack, self.source, str(self.undo))
++        m = ModelFile(str(self.pack))
++        record, section = json.loads(m.read("meta"))["read_copies"], m.read(R.SECTION)
++        self.assertEqual(sorted(record["tensors"]), ["blk.0.ffn_down", "blk.0.ffn_up"])   # no head, no F32, no BF16
++        for name, t in record["tensors"].items():
++            self.assertEqual(t["offset"] % 256, 0)
++            self.assertEqual(section[t["offset"]:t["offset"] + t["bytes"]], blob(f"{name}.{R.MXFP8}", 2112))
++        undo_append(str(self.pack), str(self.undo))
++        self.assertEqual(self.pack.read_bytes(), before)
++
++    def test_refusals_leave_the_pack_alone(self):
++        before = self.pack.read_bytes()
++        write_pack(self.t / "shape.basalt", R.MXFP8, shape=(256, 8))
++        write_pack(self.t / "arch.basalt", R.MXFP8, arch="qwen4exp")
++        for pack, source in ((self.pack, self.t / "shape.basalt"), (self.pack, self.t / "arch.basalt"), (self.pack, self.pack),
++                             (self.source, self.source)):
++            with self.assertRaises(SystemExit):
++                R.add_read_copies(pack, source, str(self.undo))
++        self.assertEqual(self.pack.read_bytes(), before)
++        self.assertFalse(self.undo.exists())
++
++    def test_a_second_run_is_refused(self):
++        R.add_read_copies(self.pack, self.source, str(self.undo))
++        with self.assertRaises(SystemExit):
++            R.add_read_copies(self.pack, self.source, str(self.t / "undo2"))
++
++
++if __name__ == "__main__":
++    unittest.main()

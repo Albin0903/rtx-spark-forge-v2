@@ -1,0 +1,641 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:23:45 +0100
+Subject: [PATCH 37/44] qwen4: several slots' prompt parts read as one chunk,
+ the products over every row, each part's state its own
+
+Read buffers stay on the card while far more is free. BASALT_PROMPT_GROUP=0 and BASALT_KEEP_READ_BUFFERS=0 turn them off.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../models/qwen4exp/prefill/prefill.hpp       |  15 ++
+ src/models/qwen4exp/prefill/gdn.cpp           |  17 ++-
+ src/models/qwen4exp/prefill/inputs.cpp        |  25 +++-
+ src/models/qwen4exp/prefill/layer.cpp         |  24 +++-
+ src/models/qwen4exp/prefill/ple.cpp           |  22 ++-
+ src/models/qwen4exp/prefill/qsa.cpp           | 129 ++++++++++++++++++
+ src/models/qwen4exp/prefill/run.hpp           |   3 +
+ src/models/qwen4exp/serve/batch.cpp           |   2 +-
+ src/models/qwen4exp/serve/engine.hpp          |   6 +
+ src/models/qwen4exp/serve/prompt_read.cpp     |  19 ++-
+ src/models/qwen4exp/serve/session.cpp         |  13 ++
+ src/models/qwen4exp/serve/session.hpp         |   3 +
+ src/models/qwen4exp/serve/slot_read.cpp       |  73 ++++++++++
+ src/program/serve/session_request_read.cpp    |   6 +-
+ 14 files changed, 341 insertions(+), 16 deletions(-)
+
+diff --git a/include/basalt/models/qwen4exp/prefill/prefill.hpp b/include/basalt/models/qwen4exp/prefill/prefill.hpp
+index bc325b37d..690c3506d 100644
+--- a/include/basalt/models/qwen4exp/prefill/prefill.hpp
++++ b/include/basalt/models/qwen4exp/prefill/prefill.hpp
+@@ -195,6 +195,20 @@ public:
+     /// first, -1 for none) and is advanced to the last two of these.
+     bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+ 
++    /// Prompt parts of several sessions in one chunk: the products, the experts and the hyper-connections run once over
++    /// every part's rows, the recurrence, the PLE history, the caches and the attention on each part's own session. All
++    /// the parts' rows fit one chunk of the layout. A part's `ss->ple_prev` is as `run` wants it and is advanced.
++    struct GroupPart {
++        core::SessionState* ss = nullptr;
++        const int32_t* tokens = nullptr;
++        int64_t n = 0, pos0 = 0;
++        int64_t row0 = 0;   ///< set by run_group: its first row in the chunk
++        int64_t tap0 = 0, taps = 0;   ///< set by run_group: its rows (its last ones) in the drafter's taps
++    };
++    bool run_group(std::vector<GroupPart>& parts, std::string& err);
++    /// Whether this layout and session take run_group (one card, the BF16 attention rows, the K/V on the card).
++    bool group_ready() const;
++
+     /// For the next `run` (which must start at `run_pos0`): once its first chunk's n-gram rows have landed, the rows of
+     /// `tokens[from, to)` (the prompt's later parts) are read into the row cache on a thread, so the runs that read
+     /// them find the rows in memory.  Needs `from >= 2`; `to` is cut to what the cache holds.  Cleared by that run.
+@@ -313,6 +327,7 @@ private:
+     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
+     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
+     bool warm_ = true;                  ///< set_warm
++    const std::vector<GroupPart>* group_ = nullptr;   ///< run_group's parts while it runs
+     bool rows_in_place_ = false;        ///< the next run's rows are in this stage's own buffers (continue_in_place)
+     bool keep_last_ = false;            ///< set_keep_last
+ 
+diff --git a/src/models/qwen4exp/prefill/gdn.cpp b/src/models/qwen4exp/prefill/gdn.cpp
+index ed64d1507..711b3e071 100644
+--- a/src/models/qwen4exp/prefill/gdn.cpp
++++ b/src/models/qwen4exp/prefill/gdn.cpp
+@@ -47,9 +47,20 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
+             hook.exchange = tp_amax_exchange;
+             basalt::kernels::gdn_row_amax_hook(&hook);
+         }
+-        gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
+-                            m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV, (int8_t*) plane,
+-                            i8::plane_scales(plane, T, K));
++        if (owner.group_ != nullptr) {
++            for (const GroupPart& p : *owner.group_) {   // one after another on the stream: they share gdn_work
++                float* const st = p.ss->gdn_state + (size_t) (gdn_index - p.ss->gdn_ord0) * gdn_floats;
++                const int64_t r = p.row0;
++                gdn_recurrence_bf16(st, st + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, m.qkv + r * C,
++                                    (const float*) wc->data, m.gate + r * HV, m.beta + r * HV, m.z + r * ZV,
++                                    (const float*) wnm->data, EPS, m.gdn_work, m.y + r * ZV, p.n, m.cs, act, nullptr, nullptr,
++                                    nullptr, nullptr, (int) HV, (int8_t*) plane + r * K, i8::plane_scales(plane, T, K) + r);
++            }
++        } else {
++            gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
++                                m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV, (int8_t*) plane,
++                                i8::plane_scales(plane, T, K));
++        }
+         if (m.tp_sync != nullptr) basalt::kernels::gdn_row_amax_hook(nullptr);
+         if (!defer_output(wo) && !dense_proj(m.gemm, false, v, nullptr, T, {{"ssm_out.weight", wo, out_rows()}}, err, out_epi()))
+             return false;
+diff --git a/src/models/qwen4exp/prefill/inputs.cpp b/src/models/qwen4exp/prefill/inputs.cpp
+index 2a1733129..f17e3219d 100644
+--- a/src/models/qwen4exp/prefill/inputs.cpp
++++ b/src/models/qwen4exp/prefill/inputs.cpp
+@@ -23,7 +23,13 @@ bool Prefill::Run::Chunk::inputs() {
+     // so it reaches the copy engine only when the stream does, and the expert stream's copies (started right after the
+     // inputs) would be ahead of it there - the layer would wait for a whole layer of experts before its first kernel
+     // ---- the QSA step records of every position in the chunk
+-    for (int64_t t = 0; t < T; ++t) basalt::kernels::qsa_step_fill(m.steps_host.data() + t * basalt::kernels::kStepCount, p0 + t, s);
++    if (owner.group_ != nullptr) {
++        for (const GroupPart& p : *owner.group_)
++            for (int64_t t = 0; t < p.n; ++t)
++                basalt::kernels::qsa_step_fill(m.steps_host.data() + (p.row0 + t) * basalt::kernels::kStepCount, p.pos0 + t, s);
++    } else {
++        for (int64_t t = 0; t < T; ++t) basalt::kernels::qsa_step_fill(m.steps_host.data() + t * basalt::kernels::kStepCount, p0 + t, s);
++    }
+     cudaMemcpyAsync(m.steps_dev, m.steps_host.data(), (size_t) T * basalt::kernels::kStepCount * 4,
+                     cudaMemcpyHostToDevice, m.cs);
+     // a chunk whose PLE gather is done (read ahead during the previous chunk) lands its rows here too, ahead of the expert
+@@ -123,6 +129,22 @@ bool Prefill::Run::Chunk::inputs() {
+             return false;
+         }
+         int32_t* const ids = m.tok_host.data() + T;
++        if (owner.group_ != nullptr) {   // each part after its own two tokens; the upload has left the host when it returns
++            for (const GroupPart& p : *owner.group_) {
++                ids[0] = p.ss->ple_prev[0];
++                ids[1] = p.ss->ple_prev[1];
++                std::copy(p.tokens, p.tokens + p.n, ids + 2);
++                if (const cudaError_t st = cudaMemcpyAsync(m.tok_dev, ids, (size_t) (p.n + 2) * sizeof(int32_t),
++                                                           cudaMemcpyHostToDevice, m.cs); st != cudaSuccess) {
++                    err = std::string("prefill: PLE token IDs: ") + cudaGetErrorString(st);
++                    return false;
++                }
++                try {
++                    basalt::kernels::ple_dev_gather(*ss.ple.table->vram(), m.tok_dev + 2, m.tok_dev, (int) p.n,
++                                                    m.ple_emb + p.row0 * N, m.cs);
++                } catch (const std::exception& e) { err = e.what(); return false; }
++            }
++        } else {
+         ids[0] = prev[0];
+         ids[1] = prev[1];
+         for (int64_t i = 0; i < T; ++i) ids[2 + i] = (int32_t) tokens[c0 + i];
+@@ -138,6 +160,7 @@ bool Prefill::Run::Chunk::inputs() {
+                 basalt::kernels::ple_dev_gather(*ss.ple.table->vram(), m.tok_dev + a + 2, m.tok_dev + a,
+                                                 (int) std::min<int64_t>(65535, T - a), m.ple_emb + a * N, m.cs);
+         } catch (const std::exception& e) { err = e.what(); return false; }
++        }
+     } else if (ple_on && !ple_next.valid())
+         ple_next = std::async(std::launch::async, [&run = run, c0 = c0, b = ple_buf] {
+             return run.ple_gather(c0, b, run.ple_next_err);
+diff --git a/src/models/qwen4exp/prefill/layer.cpp b/src/models/qwen4exp/prefill/layer.cpp
+index eaddb5a58..dd3a18e7e 100644
+--- a/src/models/qwen4exp/prefill/layer.cpp
++++ b/src/models/qwen4exp/prefill/layer.cpp
+@@ -44,6 +44,20 @@ bool Prefill::Run::Chunk::defer_output(const core::WeightRef* wo) {
+     return true;
+ }
+ 
++void Prefill::Run::Chunk::tap_rows(size_t k, const float* rows, int64_t at0) {
++    const auto copy = [&](int64_t dst, int64_t row, int64_t n) {
++        if (n > 0)
++            basalt::kernels::copy_2d_to_mapped(owner.df_taps_ + (size_t) dst * owner.df_ld_ + k * N, owner.df_ld_,
++                                               rows + (size_t) (row - at0) * N, N, n, m.cs);
++    };
++    if (owner.group_ != nullptr) {
++        for (const GroupPart& p : *owner.group_) copy(p.tap0, p.row0 + p.n - p.taps, p.taps);
++        return;
++    }
++    const int64_t nt = owner.dflash2_tap_rows(T);
++    copy(0, T - nt, nt);
++}
++
+ bool Prefill::Run::Chunk::layer(int64_t l) {
+     core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
+     if (owner.on_layer && LB == 0 && owner.next_ == nullptr) owner.on_layer(l, g.n_layers, T, p0);
+@@ -142,15 +156,13 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
+                         (const int8_t*) wu->i8, (const float*) wu->i8_scales, m.Rb, m.grs, (const float*) wn->data,
+                         mixed32, mixed_bf, m.mixed_h, T, m.cs);
+         if (tap >= 0) {   // the chunk's last rows
+-            const int64_t nt = owner.dflash2_tap_rows(T);
+-            basalt::kernels::copy_2d_to_mapped(owner.df_taps_ + (size_t) tap * N, owner.df_ld_,
+-                                               m.mixed + (size_t) (T - nt) * N, N, nt, m.cs);
++            tap_rows((size_t) tap, m.mixed, 0);
+         }
+ 
+         if (half == 0 && !core::is_qsa_layer(g, l)) {
+             if (!gdn(v)) return false;
+         } else if (half == 0) {
+-            if (!qsa(v)) return false;
++            if (!(owner.group_ != nullptr ? qsa_group(v) : qsa(v))) return false;
+         } else {
+             if (!moe(l, v)) return false;
+         }
+@@ -302,7 +314,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
+     if (owner.df_taps_ != nullptr)
+         for (size_t k = 0; k < owner.df_layers_.size(); ++k)
+             if ((int) k == last_layer_tap_slot(l, g.n_layers, owner.df_layers_)) {
+-                const int64_t nt = owner.dflash2_tap_rows(T);
++                const int64_t nt = owner.group_ != nullptr ? T : owner.dflash2_tap_rows(T);
+                 const core::WeightRef *hn = m.wt->find("output_hc_norm.weight"), *hd = m.wt->find("output_hc_down.weight"),
+                                       *hu = m.wt->find("output_hc_up.weight");
+                 if (nt > 0 && hn && hd && hu) {
+@@ -356,7 +368,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
+                             gr_up_mix_q(m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), nt, LR),
+                                         (const int8_t*) hu->i8, (const float*) hu->i8_scales, rb, m.grs,
+                                         (const float*) hn->data, mx, m.mixed_bf + (T - nt) * N, m.mixed_h + (T - nt) * N, nt, m.cs);
+-                        basalt::kernels::copy_2d_to_mapped(owner.df_taps_ + (size_t) k * N, owner.df_ld_, mx, N, nt, m.cs);
++                        tap_rows(k, mx, T - nt);
+                     }
+                 }
+                 break;
+diff --git a/src/models/qwen4exp/prefill/ple.cpp b/src/models/qwen4exp/prefill/ple.cpp
+index 722908d76..fcaf3f0a9 100644
+--- a/src/models/qwen4exp/prefill/ple.cpp
++++ b/src/models/qwen4exp/prefill/ple.cpp
+@@ -22,6 +22,18 @@ using namespace detail;
+ 
+ bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
+     const int64_t T = chunk_len(c0);
++    if (owner.group_ != nullptr) {
++        uint32_t* const rows = m.ple_rows[buf].data();
++        for (const GroupPart& p : *owner.group_) {
++            int32_t pv[2] = {p.ss->ple_prev[0], p.ss->ple_prev[1]};
++            for (int64_t t = 0; t < p.n; ++t) {
++                basalt::kernels::ngram_rows(&p.tokens[t], pv, 1, ss.ple.consts, rows + (p.row0 + t) * basalt::kernels::PLE_N_HEADS);
++                pv[0] = pv[1];
++                pv[1] = p.tokens[t];
++            }
++        }
++        return ss.ple.table->gather_rows(rows, (size_t) T, m.ple_emb_host[buf], e);
++    }
+     if (m.tp_sync != nullptr && m.tp_ple != nullptr) {
+         TpPleShare& sh = *m.tp_ple;
+         if (m.tp_sync->rank == 1) {
+@@ -201,7 +213,15 @@ bool Prefill::Run::Chunk::ple_rows() {
+             }
+             m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
+             try {
+-                basalt::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gate, (int) nb, m.cs);
++                if (owner.group_ == nullptr)
++                    basalt::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gate, (int) nb, m.cs);
++                else
++                    for (const GroupPart& p : *owner.group_) {   // the part's rows in this sub-batch, on its own history
++                        const int64_t a = std::max(p.row0, s0), b = std::min(p.row0 + p.n, s0 + nb), o = a - s0;
++                        if (a < b)
++                            basalt::kernels::native_ple_postops_batch(key + o * HD, m.R + a * D, val + o * N, p.ss->ple.hist, pw,
++                                                                      qn + o * HD, gate + o * 4, (int) (b - a), m.cs);
++                    }
+             } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
+         }
+         owner.stats_.ms_ple += ms_since(tp);
+diff --git a/src/models/qwen4exp/prefill/qsa.cpp b/src/models/qwen4exp/prefill/qsa.cpp
+index 803ddfab4..9f92f7ea5 100644
+--- a/src/models/qwen4exp/prefill/qsa.cpp
++++ b/src/models/qwen4exp/prefill/qsa.cpp
+@@ -3,6 +3,7 @@
+ #include "basalt/models/qwen4exp/decode/mtp.hpp"
+ #include "basalt/models/qwen4exp/decode/layout.hpp"
+ #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
++#include "basalt/models/qwen4exp/kernels/cvec.hpp"
+ #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+ #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
+ #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
+@@ -19,6 +20,7 @@
+ #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+ #include "basalt/prefill/i8_gemm.hpp"
+ #include <algorithm>
++#include <array>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -481,6 +483,133 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+     return true;
+ }
+ 
++// The QSA layer of a group read (run_group): the products over every part's rows at once, then each part's rows on its own
++// session's cells, indexer and selection, as qsa() runs a chunk of them. Only the layout group_ready() names.
++bool Prefill::Run::Chunk::qsa_group(const core::LayerView& v) {
++    const core::WeightRef *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
++                          *wv = need(v, "attn_v.weight", err), *wo = need(v, "attn_output.weight", err),
++                          *wik = need(v, "indexer.k_proj.weight", err), *wiq = need(v, "indexer.q_proj.weight", err),
++                          *wqn = need(v, "attn_q_norm.weight", err), *wkn = need(v, "attn_k_norm.weight", err),
++                          *wiqn = need(v, "indexer.q_norm.weight", err), *wikn = need(v, "indexer.k_norm.weight", err);
++    if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
++    const bool idx_i8 = wiq->i8 != nullptr && wik->i8 != nullptr;
++    if (!dense_proj(m.gemm, false, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qfb}, {"attn_k.weight", wk, m.Kb},
++                                                     {"attn_v.weight", wv, m.Vb}}, err, i8::Epilogue::StoreBF16) ||
++        !(idx_i8 ? dense_proj(m.gemm, false, v, nullptr, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
++                                                             {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
++                 : bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err) &&
++                       bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err)))
++        return false;
++    const auto& rope = basalt::kernels::rope_scaling();
++    void* const plane = m.gemm.i8_plane();
++    float* const scales = i8::plane_scales(plane, T, ZV);
++    for (const GroupPart& p : *owner.group_) {
++        const core::QsaState& st = p.ss->qsa_states[qsa_index];
++        const int64_t r0 = p.row0;
++        uint16_t* const Kb = m.Kb + r0 * 512;
++        uint16_t* const Vb = m.Vb + r0 * 512;
++        const uint16_t* const Qfb = m.Qfb + r0 * 2 * ZV;
++        uint16_t* const qb = m.qb + r0 * ZV;
++        float* const q_idx = m.q_idx + r0 * IDXQ;
++        const int32_t* const steps = m.steps_dev + r0 * basalt::kernels::kStepCount;
++        const int32_t* const host = m.steps_host.data() + r0 * basalt::kernels::kStepCount;
++        int32_t* const sel = m.sel_ids + r0 * m.cap;
++        norm_rope(Kb, s.n_head_kv * 256, 256, Kb, s.n_head_kv * 256, 256, (const float*) wkn->data, p.n, s.n_head_kv, 256, EPS,
++                  p.pos0, rope, m.cs);
++        kv_append(Kb, Vb, p.n, p.pos0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
++                  st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs, &st.host, nullptr,
++                  (int) s.n_head_kv);
++        norm_rope(Qfb, NH * 512, 512, qb, ZV, 256, (const float*) wqn->data, p.n, NH, 256, EPS, p.pos0, rope, m.cs);
++        norm_rope(q_idx, IDXQ, IDXD, q_idx, IDXQ, IDXD, (const float*) wiqn->data, p.n, 4, IDXD, EPS, p.pos0, rope, m.cs);
++        const basalt::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_pooled_stride, st.idx_block_pos};
++        try {
++            basalt::kernels::native_qsa_indexer_append_batch(m.idx_raw + r0 * IDXD, p.n, p.pos0, 0, (const float*) wikn->data, EPS,
++                                                             ib, s, st.max_cells, rope, m.cs);
++        } catch (const std::exception& e) {
++            err = "prefill indexer: a group read's layer " + std::to_string(v.layer()) + ": " + e.what();
++            return false;
++        }
++        // the windows of qsa(): rows as wide as the part's last query reaches
++        const auto bids = [&](int64_t t) { return (int64_t) host[t * basalt::kernels::kStepCount + basalt::kernels::kStepNBid]; };
++        const int64_t cols = std::min<int64_t>(m.max_blocks, (bids(p.n - 1) + 2 + 63) / 64 * 64);
++        constexpr int64_t kWindowScoreBytes = 24ll << 20;
++        const int64_t wide = std::min((m.sel_batch * m.max_blocks) / cols, kWindowScoreBytes / (cols * 4)) / 256 * 256;
++        const int64_t win = wide > m.sel_batch ? std::min<int64_t>(wide, 4096) : m.sel_batch;
++        const int64_t stride = wide > m.sel_batch ? cols : m.max_blocks;
++        for (int64_t t0 = 0; t0 < p.n; t0 += win) {
++            const int64_t nb = std::min(win, p.n - t0), active = bids(t0 + nb - 1) + 1;
++            const int32_t* const steps0 = steps + t0 * basalt::kernels::kStepCount;
++            if (!basalt::kernels::qsa_block_scores_bf16(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, q_idx + t0 * IDXQ, steps0,
++                                                        nb, stride, s, m.sel_scores, m.cs, active)) {
++                err = "prefill: a group read's scores did not run in BF16";
++                return false;
++            }
++            if (!basalt::kernels::qsa_block_topk_part(m.sel_scores, steps0, nb, stride, m.cap, s, sel + t0 * m.cap, m.attn,
++                                                      m.attn_bytes, m.cs, active))
++                basalt::kernels::qsa_block_topk(m.sel_scores, steps0, nb, stride, m.cap, s, sel + t0 * m.cap, m.cs, active);
++        }
++        basalt::kernels::QsaAttnPools pools = core::qsa_attn_pools(st);
++        pools.kv_fp4 = st.kv_fp4;
++        if (!basalt::kernels::qsa_prompt_attn_union_bf16(qb, pools, sel, steps, m.cap, s, Qfb, m.attn_h + r0 * ZV, p.n, m.attn,
++                                                         m.attn_bytes, m.cs, (int8_t*) plane + r0 * ZV, scales + r0)) {
++            err = "prefill: a group read's union attention did not run";
++            return false;
++        }
++    }
++    if (!dense_proj(m.gemm, false, v, nullptr, T, {{"attn_output.weight", wo, out_rows()}}, err, out_epi())) return false;
++    ++qsa_index;
++    return true;
++}
++
++bool Prefill::group_ready() const {
++    const Impl& m = *impl_;
++    if (m.g == nullptr || m.ss == nullptr || !m.qsa_bf16 || m.g->native_dense || m.tp_sync != nullptr || next_ != nullptr ||
++        stage_lb_ != 0 || hand_in_ != nullptr || embd_rows != nullptr || basalt::kernels::cvec().loaded() || m.g->n_qsa_layers() == 0)
++        return false;
++    const core::QsaState& st = m.ss->qsa_states[m.ss->qsa_primary()];
++    if (st.kv_mode != 0 || st.kv_disk != nullptr || st.kv_rot || st.kv_hybrid || st.kv_fp4) return false;
++    if (m.ss->ple.ready() && m.ss->ple.w.key_bf16 == nullptr && m.ss->ple.w.key_native_data == nullptr) return false;
++    basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
++    s.n_head = m.g->n_head; s.n_head_kv = m.g->n_head_kv; s.head_dim = m.g->head_dim; s.idx_n_head = m.g->idx_q_heads;
++    s.idx_dim = m.g->idx_key_dim; s.idx_top_k = m.g->idx_top_k; s.idx_block = m.g->idx_block; s.n_rot = m.g->n_rot;
++    return basalt::kernels::qsa_block_scores_bf16_ready(s);
++}
++
++bool Prefill::run_group(std::vector<GroupPart>& parts, std::string& err) {
++    if (parts.empty() || !group_ready()) { err = "prefill: this start takes no group read"; return false; }
++    std::vector<int64_t> tokens;
++    std::vector<std::array<int32_t, 2>> prev;
++    const int64_t share = df_rows_ / (int64_t) parts.size();   // the drafter's tap rows a part may hold when all do not fit
++    int64_t rows = 0, tap = 0;
++    for (const GroupPart& p : parts) rows += p.n;
++    const bool all_taps = rows <= df_rows_;
++    for (GroupPart& p : parts) {
++        if (p.n <= 0 || p.pos0 <= 0) { err = "prefill: an empty part in a group read"; return false; }
++        p.row0 = (int64_t) tokens.size();
++        p.tap0 = tap;
++        p.taps = df_taps_ == nullptr ? 0 : all_taps ? p.n : std::min(p.n, share);
++        tap += p.taps;
++        std::array<int32_t, 2> pv{p.ss->ple_prev[0], p.ss->ple_prev[1]};
++        for (int64_t t = 0; t < p.n; ++t) {
++            tokens.push_back(p.tokens[t]);
++            pv = {pv[1], p.tokens[t]};
++        }
++        prev.push_back(pv);
++    }
++    if (rows > impl_->T) { err = "prefill: a group read wider than the chunk"; return false; }
++    set_ple_warm(nullptr, 0, 0, 0);
++    set_head_chunk(0);
++    group_ = &parts;
++    const bool ok = run(tokens.data(), rows, 0, err);
++    group_ = nullptr;
++    if (ok)
++        for (size_t i = 0; i < parts.size(); ++i) {
++            parts[i].ss->ple_prev[0] = prev[i][0];
++            parts[i].ss->ple_prev[1] = prev[i][1];
++        }
++    return ok;
++}
++
+ void log_two_pass_counts(cudaStream_t cs) {
+     namespace tp = basalt::kernels::two_pass;
+     unsigned long long c[tp::kStatCount] = {};
+diff --git a/src/models/qwen4exp/prefill/run.hpp b/src/models/qwen4exp/prefill/run.hpp
+index de385af83..54d84c119 100644
+--- a/src/models/qwen4exp/prefill/run.hpp
++++ b/src/models/qwen4exp/prefill/run.hpp
+@@ -93,6 +93,9 @@ struct Prefill::Run::Chunk {
+     bool stage_history(int64_t l);
+     bool gdn(const core::LayerView& v);
+     bool qsa(const core::LayerView& v);
++    bool qsa_group(const core::LayerView& v);
++    /// The drafter's tap `k` from rows whose first is the chunk's row `at0`: the chunk's last ones, or each part's.
++    void tap_rows(size_t k, const float* rows, int64_t at0);
+     bool moe(int64_t l, const core::LayerView& v);
+     bool shared_expert(const core::LayerView& v, const core::WeightRef* wgi, const core::WeightRef* wsg,
+                        const core::WeightRef* wsu, const core::WeightRef* wsd, bool gate_done);
+diff --git a/src/models/qwen4exp/serve/batch.cpp b/src/models/qwen4exp/serve/batch.cpp
+index e052f2865..b25bd42f4 100644
+--- a/src/models/qwen4exp/serve/batch.cpp
++++ b/src/models/qwen4exp/serve/batch.cpp
+@@ -31,7 +31,7 @@ bool Engine::round_begin(int running, std::string& e) {
+     }
+     pipe_since_upkeep_ = 0;   // (nothing is in flight here: the pipeline's upkeep is this call)
+     pipe_ok_ = false;
+-    if (!keep_own_) {   // the buffers a read kept for the admission that followed it: reclaimed only while no read is open
++    if (!keep_own_ && !own_held_) {   // the buffers a read kept for the admission that followed it: reclaimed only while no read is open
+         release_kept_own();
+     }
+     const Clock::time_point rb0 = Clock::now();
+diff --git a/src/models/qwen4exp/serve/engine.hpp b/src/models/qwen4exp/serve/engine.hpp
+index 1f38028df..f10ac57ba 100644
+--- a/src/models/qwen4exp/serve/engine.hpp
++++ b/src/models/qwen4exp/serve/engine.hpp
+@@ -372,6 +372,8 @@ private:
+     std::vector<SlotVision> vis_slot{};
+     bool embedding_read_ = false;      ///< the read in hand is a picture's rows (its picture is already in the slot's list)
+     void release_kept_own();
++    bool own_stays();                  ///< whether a read's own buffers stay for the next read
++    bool own_held_ = false;            ///< own_stays at the last read's end
+     bool prompts_wait_ = false;        ///< other prompts wait behind the one being read (read_beside_ok)
+     bool keep_own_ = false;            ///< another admission's read follows at once: a read keeps its own buffers for it (round_begin gives them back)
+     bool read_no_split_ = false;       ///< the read in hand needs the main card alone (pictures, a slot's own table rows)
+@@ -781,6 +783,10 @@ private:
+     bool read_finish(int b, std::vector<uint32_t>& hist, int64_t& hist_tokens, std::string& e);
+     bool read_pause(std::string& e);   // between two chunks: the loan back and the slot's view let go, the read still open
+     bool read_release(const std::vector<uint32_t>& hist, bool release_own, std::string& e);
++    /// The most rows a group read takes (0: this start reads each slot's prompt alone).
++    int group_rows();
++    /// Several slots' prompt parts in one chunk of the prompt path (Prefill::run_group).
++    bool group_read(const int* slots, const basalt::model::PrefillRequest* rq, int n, std::string& e);
+     bool read_windows_ok(int64_t a, int64_t b) const;
+     bool read_windows(Session& self, const int64_t* ids, int64_t a, int64_t b, const basalt::model::PrefillRequest& r, std::string& e);
+     bool round_begin(int running, std::string& e);
+diff --git a/src/models/qwen4exp/serve/prompt_read.cpp b/src/models/qwen4exp/serve/prompt_read.cpp
+index 1355526ee..15a99d042 100644
+--- a/src/models/qwen4exp/serve/prompt_read.cpp
++++ b/src/models/qwen4exp/serve/prompt_read.cpp
+@@ -8,6 +8,7 @@
+ #include "slot_read.hpp"
+ #include "tp_prompt_coord.hpp"
+ 
++#include <cstdlib>
+ #include <system_error>
+ 
+ namespace basalt::models::qwen4exp::serve {
+@@ -732,6 +733,22 @@ bool PromptRead::read_part(int64_t a0, int64_t b0, std::string& e) {
+     return ok;
+ }
+ 
++// Whether a read's own memory may outlive it: every expert is on the card and far more is free than the slots' cells, the
++// reserve and this region want, so nothing the elastic KV prices is missing.  The next read then allocates nothing and, at
++// the same chunk, lays nothing out again.  BASALT_KEEP_READ_BUFFERS=0: given back after every read.
++bool Engine::own_stays() {
++    static const bool off = [] { const char* v = std::getenv("BASALT_KEEP_READ_BUFFERS"); return v != nullptr && std::atoi(v) == 0; }();
++    if (off || pf_parts.size() != 1 || !stages.empty() || pf_parts[0].own == nullptr || !side_all_resident(kv_side(0))) return false;
++    const basalt::core::OnDevice on(pf_parts[0].dev);
++    size_t free_b = 0, total_b = 0;
++    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
++        (void) cudaGetLastError();
++        return false;
++    }
++    constexpr uint64_t kSpare = 8ull << 30;
++    return (uint64_t) free_b >= ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) + kOwnHeadroom + kSpare;
++}
++
+ void Engine::release_kept_own() {
+     // a read claims its slot before it can lend a kept region, so the reclaim is ordered against the claim: swap the
+     // regions out under the claim's lock - a read that claims after this finds them gone and lends fresh ones - then
+@@ -779,7 +796,7 @@ bool PromptRead::finish(const std::vector<uint32_t>& hist, std::string& e, bool
+     if (!(rt_.pf_parts.size() == 1 && rt_.begin_loan_return(rt_.pf_parts[0], hist)) && !refill(e)) return false;
+     rt_.loan_part_complete_ = false;
+     // a read's own memory goes back: the elastic KV prices its ceiling on the free VRAM, so between requests it must not hold any
+-    if (release_own && !rt_.keep_own_)
++    if (release_own && !rt_.keep_own_ && !(rt_.own_held_ = rt_.own_stays()))
+         for (PfPart& p : rt_.pf_parts) free_own(p);
+     return true;
+ }
+diff --git a/src/models/qwen4exp/serve/session.cpp b/src/models/qwen4exp/serve/session.cpp
+index 8d2410c33..7d371e7f7 100644
+--- a/src/models/qwen4exp/serve/session.cpp
++++ b/src/models/qwen4exp/serve/session.cpp
+@@ -919,6 +919,19 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
+     return {Status::Error, err};
+ }
+ 
++Result Session::prefill_group(basalt::model::ModelSession* const* ss, const basalt::model::PrefillRequest* rq, int n) {
++    std::vector<int> slots;
++    for (int i = 0; i < n; ++i) {
++        Session& s = *static_cast<Session*>(ss[i]);
++        s.clear_drawn();
++        slots.push_back(s.b_);
++        if (Result r = s.kv_back(rq[i].pos + rq[i].n_tokens); !r.ok()) return r;
++    }
++    std::string err;
++    if (!e_.commit_settle(err) || !e_.group_read(slots.data(), rq, n, err)) return {Status::Error, "qwen4exp: " + err};
++    return {};
++}
++
+ void Session::end_prompt() {
+     read_from_ = INT64_MAX;
+     if (!reading_) return;
+diff --git a/src/models/qwen4exp/serve/session.hpp b/src/models/qwen4exp/serve/session.hpp
+index 52a9c27a4..9295709eb 100644
+--- a/src/models/qwen4exp/serve/session.hpp
++++ b/src/models/qwen4exp/serve/session.hpp
+@@ -59,6 +59,9 @@ public:
+     bool skip_draft_for_series(int rows) const override;
+     int prompt_fold_window() const override;
+     int64_t prompt_fold_turn_limit() const override { return e_.o.short_read; }
++    int64_t prompt_fold_read_limit() const override { return e_.o.short_read; }
++    int prompt_group_rows() const override { return e_.group_rows(); }
++    basalt::model::Result prefill_group(basalt::model::ModelSession* const* ss, const basalt::model::PrefillRequest* rq, int n) override;
+     int own_window(const float* chance, int n) const override;
+     bool copy_drafts() const override { return max_window() > 1; }   // a window of one row has nothing to copy
+     // the model's PLE table: its lookup fills its window's whole room
+diff --git a/src/models/qwen4exp/serve/slot_read.cpp b/src/models/qwen4exp/serve/slot_read.cpp
+index cd8cd0e11..655fc4570 100644
+--- a/src/models/qwen4exp/serve/slot_read.cpp
++++ b/src/models/qwen4exp/serve/slot_read.cpp
+@@ -5,6 +5,7 @@
+ #include "slot_read.hpp"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <vector>
+ 
+ namespace basalt::models::qwen4exp::serve {
+@@ -211,6 +212,78 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
+     return ok ? 0 : 1;
+ }
+ 
++int Engine::group_rows() {
++    static const bool off = [] { const char* v = std::getenv("BASALT_PROMPT_GROUP"); return v != nullptr && std::atoi(v) == 0; }();
++    if (off || solo() || !beside_card() || mtp_on || dm_on || !mrope_host.empty() || !sp.group_ready() ||
++        !side_all_resident(kv_side(0)))
++        return 0;
++    return (int) std::min<int64_t>(read_cap(), 8192);
++}
++
++bool Engine::group_read(const int* slots, const basalt::model::PrefillRequest* rq, int n, std::string& e) {
++    solo_leave(e);
++    struct Claims {
++        ReadingClaims& c;
++        std::vector<int> on;
++        ~Claims() { for (const int b : on) c.finish(b); }
++    } claims{reading_claims, {}};
++    for (int i = 0; i < n; ++i)
++        if (reading_claims.claim(slots[i])) claims.on.push_back(slots[i]);
++    if (!finish_loan_return(true, e)) return false;
++    (void) cudaGetLastError();
++    apply_pending(true);
++    if (!xq_drain()) { e = "an adaptive refill failed"; return false; }
++    std::vector<basalt::prefill::Prefill::GroupPart> parts;
++    int64_t rows = 0;
++    for (int i = 0; i < n; ++i) {
++        const int b = slots[i];
++        if (!df_rings(b, e)) return false;
++        make_view(rviews[(size_t) b], b);
++        if (df_on) dflash2.note_prompt(rq[i].tokens, rq[i].n_tokens);
++        basalt::prefill::Prefill::GroupPart p;
++        p.ss = &rviews[(size_t) b];
++        p.tokens = rq[i].tokens;
++        p.n = rq[i].n_tokens;
++        p.pos0 = rq[i].pos;
++        parts.push_back(p);
++        rows += p.n;
++    }
++    sp.set_session(*parts[0].ss);
++    PromptRead rd(*this, parts[0].ss, nullptr, 0, slots[0]);
++    loan_part_complete_ = false;
++    bool ok = rd.lend(rows, e, (rows + 255) / 256 * 256, 0);
++    if (ok) {
++        // each slot's drafter context from its own tap rows, once the chunk has run
++        sp.on_chunk = [&](const float*, int64_t, int64_t, std::string& ce) {
++            for (size_t i = 0; df_on && i < parts.size(); ++i) {
++                const auto& p = parts[i];
++                const int64_t tail = p.pos0 + p.n - p.taps;
++                if (p.taps < p.n) dflash2.skip_prompt_gap(slots[i], tail);
++                if (!dflash2.commit(1, slots[i], (int) p.tap0, (int) p.taps, tail, nullptr, ce)) return false;
++            }
++            return true;
++        };
++        sp.should_stop = nullptr;
++        ok = sp.run_group(parts, e);
++        sp.on_chunk = nullptr;
++    }
++    loan_part_complete_ = ok;
++    if (ok)
++        for (int i = 0; i < n; ++i) {
++            basalt::core::SessionState& slot = slot_state(slots[i]);
++            const basalt::core::SessionState& view = rviews[(size_t) slots[i]];
++            slot.ple_prev[0] = view.ple_prev[0];
++            slot.ple_prev[1] = view.ple_prev[1];
++            slot.ple_token = view.ple_token;
++        }
++    std::string back;
++    if (!read_release({}, true, back)) {
++        if (ok) e = back;
++        ok = false;
++    }
++    return ok;
++}
++
+ bool Engine::read_windows_ok(int64_t a, int64_t b) const {
+     if (sp.embd_rows != nullptr)
+         for (int64_t i = a; i < b; ++i)
+diff --git a/src/program/serve/session_request_read.cpp b/src/program/serve/session_request_read.cpp
+index 4dc6b54ec..a24cb57f7 100644
+--- a/src/program/serve/session_request_read.cpp
++++ b/src/program/serve/session_request_read.cpp
+@@ -229,9 +229,9 @@ Flow SessionRequest::read_to(int64_t to) {
+     }
+     int fw = rt_.session().prompt_fold_window();
+     const bool batch = batch_first || (runtime_.slot0_solo() && runtime_.admit_slot == 0);
++    bool company = runtime_.admit_hold;   // BGEN more=1: the server has another request waiting for admission
++    for (const BSlot& sl : rt_.bs) company = company || (sl.active && !sl.pend.empty());
+     if (fw > 1 && rt_.session().prompt_fold_with_company()) {   // alone, the prompt reads in one go: sharing windows pays beside other requests
+-        bool company = runtime_.admit_hold;   // BGEN more=1: the server has another request waiting for admission
+-        for (const BSlot& sl : rt_.bs) company = company || (sl.active && !sl.pend.empty());
+         if (!company || !batch) fw = 1;   // only a request that reads in a batch slot folds
+     }
+     // the short tail after a turn checkpoint is read by the first decode window itself, not as a part of its own:
+@@ -243,7 +243,7 @@ Flow SessionRequest::read_to(int64_t to) {
+         return Flow::proceed;
+     }
+     // (a prompt's first part is read at once: the requests admitted next may start with the same tokens and take its checkpoint)
+-    const int64_t group_max = at > 0 ? std::min<int64_t>(kGroupReadMax, rt_.session().prompt_group_rows()) : 0;
++    const int64_t group_max = at > 0 && company && batch ? std::min<int64_t>(kGroupReadMax, rt_.session().prompt_group_rows()) : 0;
+     const int64_t fold_max = std::max(group_max, std::min<int64_t>(kWindowReadMax, rt_.session().prompt_fold_read_limit()));
+     if (fw > 1 && to > at && n - 1 - at <= fold_max && next_block_ >= blocks_.size() && ppl == nullptr) {
+         // The slot reads the remaining text in batch windows, stopping at its turn checkpoint before the reply header.

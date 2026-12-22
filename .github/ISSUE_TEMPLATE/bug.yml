@@ -1,0 +1,28 @@
+name: Bug
+description: A build that fails, a server that stops, or a wrong answer
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Profile and engine commit
+      placeholder: qwen4, git rev-parse --short HEAD
+    validations:
+      required: true
+  - type: input
+    id: machine
+    attributes:
+      label: Laptop, driver and CUDA
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Command and log
+      description: Remove your user name, keys and private text first.
+      render: text

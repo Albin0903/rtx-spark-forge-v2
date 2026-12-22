@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 11:11:07 +0100
+Subject: [PATCH 19/44] serve: Muse Glimmer's thinking off is its low level, so
+ the reasoning budget still applies
+
+The template has no switch that turns the reasoning off: off renders as low and the model opens a reasoning message.
+Without none_effort the budget was not armed and a short max_tokens could end inside it, with an empty answer.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ serve/models/museglimmer.py | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/serve/models/museglimmer.py b/serve/models/museglimmer.py
+index 6efcb5ea1..a69ecf8fd 100644
+--- a/serve/models/museglimmer.py
++++ b/serve/models/museglimmer.py
+@@ -519,6 +519,7 @@ class MuseGlimmer(Dialect):
+     closes_message_for_call = True      # a call is a message of its own: the open one (commentary) ends first
+     marked_controls = FRAMING
+     late_system = True                  # the template writes a system turn wherever the conversation holds one
++    none_effort = True                  # thinking off renders as low, and the model still opens a reasoning message
+     answer_lead = ""
+     call_newlines = 0
+     image_pad = IMAGE_PAD

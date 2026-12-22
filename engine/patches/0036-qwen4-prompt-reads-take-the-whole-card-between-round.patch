@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:11:46 +0100
+Subject: [PATCH 36/44] qwen4: prompt reads take the whole card between rounds,
+ beside the windows on request (BASALT_READ_BESIDE)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ include/basalt/model/adapter.hpp           |  2 ++
+ src/models/qwen4exp/serve/engine.hpp       |  1 +
+ src/models/qwen4exp/serve/session.hpp      |  1 +
+ src/models/qwen4exp/serve/slots.cpp        | 14 +++++++++++++-
+ src/program/serve/session_request_read.cpp |  1 +
+ 5 files changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/include/basalt/model/adapter.hpp b/include/basalt/model/adapter.hpp
+index e47a558f9..5125a5469 100644
+--- a/include/basalt/model/adapter.hpp
++++ b/include/basalt/model/adapter.hpp
+@@ -319,6 +319,8 @@ public:
+     virtual void end_prompt() {}
+     /// Another admission's prompt read follows at once (until the next end_prompt): buffers the read holds may stay for it.
+     virtual void admissions_follow(bool more) { (void) more; }
++    /// Before a prompt's read: whether other requests wait for theirs behind it.
++    virtual void prompts_wait(bool more) { (void) more; }
+     /// A logit bias (device copy, n_vocab floats) for the next draws; null clears it.
+     virtual Result set_logit_bias(const float* bias) { (void) bias; return {Status::NotImplemented, "this model takes no logit bias"}; }
+     /// The control vector the engine loaded (`--control-vector-scaled`): the requests from here run with it (`on`) or
+diff --git a/src/models/qwen4exp/serve/engine.hpp b/src/models/qwen4exp/serve/engine.hpp
+index 789a2ff9b..1f38028df 100644
+--- a/src/models/qwen4exp/serve/engine.hpp
++++ b/src/models/qwen4exp/serve/engine.hpp
+@@ -372,6 +372,7 @@ private:
+     std::vector<SlotVision> vis_slot{};
+     bool embedding_read_ = false;      ///< the read in hand is a picture's rows (its picture is already in the slot's list)
+     void release_kept_own();
++    bool prompts_wait_ = false;        ///< other prompts wait behind the one being read (read_beside_ok)
+     bool keep_own_ = false;            ///< another admission's read follows at once: a read keeps its own buffers for it (round_begin gives them back)
+     bool read_no_split_ = false;       ///< the read in hand needs the main card alone (pictures, a slot's own table rows)
+     int64_t mrope_cells() const { return o.max_context + 64; }
+diff --git a/src/models/qwen4exp/serve/session.hpp b/src/models/qwen4exp/serve/session.hpp
+index a05a6faa1..52a9c27a4 100644
+--- a/src/models/qwen4exp/serve/session.hpp
++++ b/src/models/qwen4exp/serve/session.hpp
+@@ -26,6 +26,7 @@ public:
+     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& r) override;
+     void end_prompt() override;
+     void admissions_follow(bool more) override { e_.keep_own_ = more; }
++    void prompts_wait(bool more) override { e_.prompts_wait_ = more; }
+     int prefill_window_rows() const override;
+     // alone, a read goes in parts of whole chunks, so that it can give way to a shorter request (BYIELD) between two
+     int prefill_alone_rows() const override;
+diff --git a/src/models/qwen4exp/serve/slots.cpp b/src/models/qwen4exp/serve/slots.cpp
+index 5901d50c4..f597abcdc 100644
+--- a/src/models/qwen4exp/serve/slots.cpp
++++ b/src/models/qwen4exp/serve/slots.cpp
+@@ -1,5 +1,6 @@
+ // src/models/qwen4exp/serve/slots.cpp - what a slot's session asks of the engine: its state, cells, running state
+ // and the facts the shared server reports.
++#include <cstdlib>
+ #include "admission.hpp"
+ #include "basalt/core/device_copy.hpp"
+ #include "basalt/core/green_ctx.hpp"
+@@ -798,7 +799,18 @@ void Engine::split_read_share() {
+ 
+ bool Engine::read_beside_ok(std::string& why, int b, int64_t from) {
+     why.clear();
+-    if (!beside_card())
++    // Beside the windows a read has half the card's SMs: about half its speed, and every prompt queued behind it waits for
++    // it. On the N1X eight agents lose more there than their windows gain, so a read goes between the rounds.
++    // BASALT_READ_BESIDE: 1 beside the windows whenever it can, auto only while no other prompt waits.
++    static const int beside_mode = [] {
++        const char* v = std::getenv("BASALT_READ_BESIDE");
++        return v == nullptr ? 0 : std::string(v) == "auto" ? -1 : std::atoi(v) != 0 ? 1 : 0;
++    }();
++    if (beside_mode == 0)
++        why = "reads take the whole card";
++    else if (beside_mode < 0 && prompts_wait_)
++        why = "other prompts wait";
++    else if (!beside_card())
+         why = "the model is not on one card";
+     else if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) why = "the K/V is in host memory";
+     else if (mtp_on) why = "the MTP drafter";
+diff --git a/src/program/serve/session_request_read.cpp b/src/program/serve/session_request_read.cpp
+index 50d80b14e..4dc6b54ec 100644
+--- a/src/program/serve/session_request_read.cpp
++++ b/src/program/serve/session_request_read.cpp
+@@ -204,6 +204,7 @@ Flow SessionRequest::read_to(int64_t to) {
+     }
+     // A shorter admitted request can still owe its first windows. Give it a bounded turn before a parked read resumes,
+     // or before a fresh multi-chunk between-rounds read would hold newly admitted slots behind chunk 1.
++    rt_.session().prompts_wait(runtime_.admit_hold);
+     const bool first_turn_resumed = at == read_from && resumed_partial && rt_.session().prefill_yieldable();
+     const bool first_turn_fresh =
+         at == read_from && !resumed_partial &&
