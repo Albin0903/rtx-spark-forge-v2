@@ -161,6 +161,7 @@ Un noyau plus rapide qui change les réponses est un bug. Il y a une exception, 
 | 40 questions dont la réponse se calcule | Qwen4 40, Muse 40, Nano 39 avec tous ses experts et 36 à 37 quand il en saute (réglage par défaut) | `tools/check_answers.py` |
 | 300 questions : maths, connaissances, code exécuté contre des tests, appels d'outils | Qwen4 280, Nano 276 | `tools/check_quality.py` |
 | Les mêmes 300, Nano sautant des experts | 278 : 5 bonnes réponses perdues, 7 gagnées, aucune perte détectée | `tools/check_quality.py` |
+| LiveCodeBench v6, Nano en effort réduit, sur les 168 problèmes notés par [une mesure indépendante](https://github.com/ErwanLorteau/mistral-5-nano-benchmarks) de l'API de Mistral | **87,5 %** ici, 88,7 % pour l'API : aucune différence détectée (p = 0,80) | |
 
 Le saut d'experts est activé par défaut : `BASALT_MISTRAL5_ROUTE_MASS=0` les utilise tous. 300 questions ne verraient pas une perte de quelques points. Ce qui n'est pas prouvé est écrit dans [**Limites**](docs/LIMITS.md) (en anglais).
 

@@ -161,6 +161,7 @@ A faster kernel that changes the answers is a bug. There is one stated exception
 | 40 computed questions | Qwen4 40, Muse 40, Nano 39 with every expert and 36 to 37 when it skips some (the default) | `tools/check_answers.py` |
 | 300 questions: math, knowledge, code run against tests, tool calls | Qwen4 280, Nano 276 | `tools/check_quality.py` |
 | The same 300, Nano skipping experts | 278: 5 right answers lost, 7 gained, no loss detected | `tools/check_quality.py` |
+| LiveCodeBench v6, Nano at low effort, the 168 problems graded by [an independent run](https://github.com/ErwanLorteau/mistral-5-nano-benchmarks) of Mistral's API | **87.5 %** here, 88.7 % for the API: no difference detected (p = 0.80) | |
 
 Skipping experts is on by default: set `BASALT_MISTRAL5_ROUTE_MASS=0` to use them all. 300 questions cannot see a loss of a few points. What is not proven is in [**Limits**](docs/LIMITS.md).
 
