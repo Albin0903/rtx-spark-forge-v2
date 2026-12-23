@@ -34,14 +34,6 @@ Les agents de code se heurtent à trois murs sur ce portable :
 - Des projets entiers écrits par Mistral 5 Nano, jugés par des tests qu'il n'a jamais vus ([résultats](#vrais-projets)).
 - Quand votre agent lit un fichier aux lignes numérotées ou emballé dans du JSON puis le réécrit, le serveur peut de nouveau le recopier, et la réécriture sort jusqu'à trois fois plus vite ([chiffres](#fichiers-lus-par-un-outil)).
 
-Avant, le 22 décembre 2026, par rapport à la version précédente :
-
-- La modification d'un fichier est de 1,2 à 1,7 fois plus rapide ([tableau](#mesures)).
-- Les petits résultats d'outils des agents en attente sont lus ensemble. L'attente pour environ 270 nouveaux jetons à 8 agents sur Qwen4 passe de 1,25 à 0,50 s ; pour environ 210 jetons à 6 agents sur Nano, de 1,00 à 0,46 s.
-- Mistral 5 Nano sert 16 clients à la fois au lieu de 6. Seize agents enregistrés finissent en 76 s au lieu de 292 : aucun ne perd sa place ni ne fait relire son contexte.
-- Mistral 5 Nano lit un texte de 16K 5 % plus vite : son état récurrent reste dans le cache de la carte.
-- Mistral 5 Nano saute les experts qui pèsent peu : 5,7 % plus vite à un client, 4,3 % à six. Cela [change certaines réponses](#qualité) et peut être désactivé.
-
 ## Modèles
 
 Un seul portable : RTX Spark N1X, 128 Go de mémoire unifiée (64 pour Windows, 64 pour la carte). Un serveur porte un modèle à la fois.
@@ -59,9 +51,65 @@ Les deux dernières colonnes sont les limites réglées dans [profiles/](profile
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-dark.svg">
-    <img alt="Vitesse des trois modèles avant et après" src="docs/assets/benchmarks-light.svg" width="100%">
+    <img alt="Vitesse de Forge, Basalt 0.11.0 et Nibbler sur la même puce" src="docs/assets/benchmarks-light.svg" width="100%">
   </picture>
 </p>
+
+<!-- engines -->
+
+Jetons par seconde sur la **même puce** (RTX Spark N1X, Windows 11 ARM64), avec les **mêmes textes** pour tous les moteurs. En gras, le meilleur de chaque colonne ; sous 5 % d'écart, c'est une égalité. Les lignes Forge et Basalt 0.11.0 ont été mesurées sur notre portable le 23 décembre 2026. Les autres ont été publiées par leurs auteurs ou des testeurs, sur une Surface Laptop Ultra. Chaque ligne avec sa source, et les chiffres des DGX Spark, sont dans [`docs/comparison.json`](docs/comparison.json).
+
+### Qwen4-35B-A3B
+
+[Banc de Nibbler](https://github.com/HelgeMagnusKeck/Nibbler/blob/main/BENCHMARKS.md). À plusieurs clients, le chiffre est leur total :
+
+| | Code, 15 tâches | Prose, 6 tâches | 4 clients | 8 clients | Lire 16K | Lire 128K |
+|---|---:|---:|---:|---:|---:|---:|
+| **Forge** | 283 | 142 | 380 | 490 | 8 620 | 7 181 |
+| Basalt 0.11.0 (mesuré ici) | 234 | 136 | 363 | 493 | 7 793 | 7 306 |
+| [Nibbler](https://github.com/HelgeMagnusKeck/Nibbler) 0.4.12 | **436** | **184** | **484** | **636** | **9 156** | **8 830** |
+| Basalt 0.8.0 | 214 | 103 | 370 | 481 | 7 426 | 7 301 |
+| llama.cpp b13358 | 64 | 48 | 138 | 134 | 2 584 | 2 279 |
+
+Nibbler est devant sur Qwen4 ; le rattraper est notre [prochain travail](#là-où-nous-perdons). Sur le banc de Basalt, un client :
+
+| | Conversation | JSON | Prose | Lire 16K | Lire 64K |
+|---|---:|---:|---:|---:|---:|
+| **Forge** | 144 | 320 | 116 | **8 470** | **8 174** |
+| Basalt 0.11.0 (mesuré ici) | **151** | **325** | **116** | 8 298 | 7 658 |
+| Basalt du 22 décembre, par [soka](https://hisoka.blog/basalt-main-vs-nosia-nano-mistral-5-nano-qwen4-muse-glimmer-benchmarks/) | 148 | 319 | 113 | 7 102 | 6 515 |
+
+### Mistral 5 Nano 95B-A7B
+
+| | Code, 15 tâches | Prose, 6 tâches | 4 clients | 8 clients | Lire 16K | Lire 128K |
+|---|---:|---:|---:|---:|---:|---:|
+| **Forge** | **150** | **133** | **209** | 276 | **4 961** | **4 588** |
+| Basalt 0.11.0 (mesuré ici) | 83 | 68 | 138 | 188 | 4 886 | 4 415 |
+| [Nibbler](https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano) 0.4.11 | 123 |  |  |  |  |  |
+| Nibbler, poids non publiés |  |  |  | **332** |  | 4 501 |
+
+| | Conversation | JSON | Prose | Lire 16K | Lire 64K |
+|---|---:|---:|---:|---:|---:|
+| **Forge** | **112** | **449** | **111** | **5 080** | **4 880** |
+| Basalt 0.11.0 (mesuré ici) | 75 | 360 | 74 | 4 842 | 4 604 |
+| Basalt du 22 décembre, par [soka](https://hisoka.blog/basalt-main-vs-nosia-nano-mistral-5-nano-qwen4-muse-glimmer-benchmarks/) | 68 | 325 | 63 | 3 580 | 3 362 |
+
+Forge écrit avec les matrices denses de Nano en 4 bits ; le fichier officiel de Basalt les garde en 8 bits. Les experts sont les mêmes. Une partie de l'avance vient de là, et des experts que [Nano saute](#qualité).
+
+### Là où nous perdons
+
+- **Qwen4 face à Nibbler** : écriture à un client comme à huit, longs textes, et premier mot d'une demande courte (210 ms contre 74).
+- **Nano à huit clients**, face à Nibbler avec son fichier non publié.
+- **La lecture sur Nano est au mieux une égalité** : le 22 décembre, sur notre portable, Nibbler lisait un autre texte de 16K à 5 230 jetons par seconde.
+- Les lignes Qwen4 utilisent les poids officiels de NVIDIA, comme Basalt et Nibbler. Le profil `qwen4` sert Swift, une version affinée de même format.
+- Les lignes de Nibbler sont le meilleur de deux passages, les nôtres un seul passage. Basalt 0.8.0 et llama.cpp ont reçu huit fois la même demande, ce qui les avantage.
+
+Pour refaire la mesure : [`tools/appbench.py`](https://github.com/HelgeMagnusKeck/Nibbler/blob/main/tools/appbench.py) de Nibbler fonctionne avec n'importe quel serveur local.
+
+<!-- /engines -->
+
+<details>
+<summary>Contre notre version précédente, 22 décembre</summary>
 
 Jetons par seconde, tous clients confondus, avant → cette version, température 0. « Avant » désigne la compilation précédente de ce moteur, sur le même portable et le même jour. Mesuré le 22 décembre 2026 ; CUDA 13.5.37, chargeur de 100 W.
 
@@ -79,6 +127,8 @@ Le nombre de clients est entre parenthèses. L'écart entre deux passages d'une 
 - « Modifier du code » : la réponse recopie l'essentiel d'un fichier fourni, le cas le plus favorable. La valeur après la flèche est la plus haute de deux passages ; [les plus basses](docs/LIMITS.md#slower-or-unchanged) sont inférieures de 6 % au plus.
 - La lecture de Nano (5 046) vient d'une séance plus récente que le reste du tableau.
 - Ces mesures ont été faites avec tous les experts de Nano.
+
+</details>
 
 ### Fichiers lus par un outil
 
@@ -138,17 +188,6 @@ Le plus gros gain ne vient pas du moteur. Notre consigne promettait aux agents u
 **Le site d'une boutique de café, une phrase au départ.** Nano l'a planifié, puis 8 agents l'ont écrit : catalogue, filtres, fiche, panier, abonnement, commande. Quatrième version, après avoir changé chaque défaut vu en contrôle automatique : 3 min 40, une erreur de compilation réparée seul.
 
 **Plus d'agents ne va pas plus vite.** Nano écrit 250 à 270 jetons par seconde au total, à 8 agents comme à 13. Au-delà de 8, chacun attend simplement davantage.
-
-### À côté d'autres projets
-
-Leurs chiffres viennent de leurs propres pages, sur d'autres machines et d'autres textes : ce tableau donne un ordre de grandeur, pas un classement.
-
-| Mistral 5 Nano | Machine | Lecture | Écriture, 1 utilisateur | Écriture, plusieurs |
-|---|---|---:|---:|---:|
-| **RTX Spark Forge** (mesuré) | RTX Spark N1X, Windows | 5 046 | 119 | 215 (6) |
-| [sojufx](https://github.com/sojufx/Mistral5-NemoChonk-Nano-NVFP4-DGX-Spark) (leurs chiffres) | DGX Spark, Linux | 4 540 | 87 | 200 (4) |
-| [OXIL](https://github.com/zach0028/oxil) 2,5 bits (leurs chiffres) | M1 Max 64 Go, macOS | 206–223 | 54–57 | 84 (8) |
-| [Nibbler](https://github.com/HelgeMagnusKeck/Nibbler) (mesuré ici, sans son fichier 4 bits non publié) | RTX Spark N1X, Windows | 12 à 15 % plus rapide que nous | 26 % plus lent que nous | |
 
 ## Qualité
 

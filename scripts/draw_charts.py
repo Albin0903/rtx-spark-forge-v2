@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Draw docs/assets/*.svg (light and dark) from docs/results.json: python scripts/draw_charts.py [--check]"""
+"""Draw docs/assets/*.svg (light and dark) from docs/results.json and docs/comparison.json: python scripts/draw_charts.py [--check]"""
 from __future__ import annotations
 
 import json
@@ -8,8 +8,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 THEMES = {
-    "light": {"surface": "#ffffff", "edge": "#e7e7e7", "ink": "#191919", "soft": "#666666", "axis": "#c2c2c2", "now": "#257de0", "before": "#c2c2c2"},
-    "dark": {"surface": "#191919", "edge": "#303030", "ink": "#efefef", "soft": "#9c9c9c", "axis": "#474747", "now": "#338ced", "before": "#5c5c5c"},
+    "light": {"surface": "#ffffff", "edge": "#e7e7e7", "ink": "#191919", "soft": "#666666", "axis": "#c2c2c2", "now": "#257de0", "before": "#c2c2c2", "other": "#7d7d7d"},
+    "dark": {"surface": "#191919", "edge": "#303030", "ink": "#efefef", "soft": "#9c9c9c", "axis": "#474747", "now": "#338ced", "before": "#5c5c5c", "other": "#9c9c9c"},
 }
 FONT = 'font-family="Segoe UI, Helvetica Neue, Arial, sans-serif"'
 
@@ -33,22 +33,40 @@ def page(width: int, height: int, label: str, c: dict, body: list[str]) -> str:
 
 
 def benchmarks(data: dict, c: dict) -> str:
-    column, left, top, step = 376, 32, 112, 62
-    rows = max(len(chart["rows"]) for chart in data["charts"])
-    out = [text(left, 40, "Before and after", c["ink"], 20, 600),
-           f'<rect x="{left}" y="56" width="12" height="12" rx="3" fill="{c["before"]}"/>', text(left + 18, 67, data["before"], c["soft"], 13),
-           f'<rect x="{left + 140}" y="56" width="12" height="12" rx="3" fill="{c["now"]}"/>', text(left + 158, 67, "this version", c["soft"], 13)]
-    for i, chart in enumerate(data["charts"]):
-        x, most = left + i * column, max(max(row[1:]) for row in chart["rows"])
-        out.append(text(x, top - 8, f'{chart["title"]}, {chart["unit"]}', c["ink"], 14, 600))
-        for j, (name, before, now) in enumerate(chart["rows"]):
-            y, scale = top + 10 + j * step, 250 / most
-            out += [text(x + 6, y + 10, name, c["soft"], 12), bar(x, y + 16, before * scale, 11, c["before"]), bar(x, y + 29, now * scale, 11, c["now"]),
-                    text(x + now * scale + 7, y + 39, f"{now:,}", c["ink"], 13, 600), text(x + before * scale + 7, y + 26, f"{before:,}", c["soft"], 12)]
-        out.append(f'<path d="M{x} {top + 20}V{top + rows * step + 2}" stroke="{c["axis"]}"/>')
-    foot = top + rows * step + 34
-    out.append(text(left, foot, f'{data["machine"]}. {data["measured"]}. Temperature 0, two alternated runs a version.', c["soft"], 12))
-    return page(left * 2 + column * len(data["charts"]) - 40, foot + 22, "Speed of the three models before and after", c, out)
+    """Three measures, both models, each engine measured on this chip under Windows with the same prompts (docs/comparison.json)."""
+    rows = [row for row in json.loads((ROOT / "docs/comparison.json").read_text(encoding="utf-8"))["rows"] if row["machine"] == "n1x-windows" and row["bench"] == "nibbler-app"]
+    engines = [("Forge", ("Forge",), "", c["now"]), ("Basalt 0.11.0", ("Basalt",), "0.11", c["before"]), ("Nibbler", ("Nibbler", "Nibbler, best settings"), "", c["other"])]
+    measures = [("Writing code, one client", "code, mean of 15 tasks", 1, None), ("Writing code, eight clients", "new code, all clients together", 8, None), ("Reading 16K of code", "source code", 1, 16384)]
+
+    def find(model: str, names: tuple, version: str, words: str, clients: int, prompt: int | None) -> int | None:
+        for name in names:
+            for row in rows:
+                if (row["model"], row["engine"], row["text"], row["clients"]) == (model, name, words, clients) and row["version"].startswith(version) and row["prompt_tokens"] in (prompt, None):
+                    return row["tokens_per_second"] and round(row["tokens_per_second"])
+        return None
+
+    column, left, top, group = 376, 32, 112, 92
+    out = [text(left, 40, "Same chip, same prompts, tokens a second", c["ink"], 20, 600)]
+    for i, (name, _, _, color) in enumerate(engines):
+        out += [f'<rect x="{left + i * 130}" y="56" width="12" height="12" rx="3" fill="{color}"/>', text(left + 18 + i * 130, 67, name, c["soft"], 13)]
+    for i, (title, words, clients, prompt) in enumerate(measures):
+        x = left + i * column
+        values = {model: [find(model, names, version, words, clients, prompt) for _, names, version, _ in engines] for model in ("qwen4", "nano")}
+        most = max(value or 0 for group_values in values.values() for value in group_values)
+        out.append(text(x, top - 8, title, c["ink"], 14, 600))
+        for j, (model, label) in enumerate((("qwen4", "Qwen4 35B"), ("nano", "Mistral 5 Nano 95B"))):
+            y = top + 10 + j * group
+            out.append(text(x + 6, y + 10, label, c["soft"], 12))
+            for k, value in enumerate(values[model]):
+                line = y + 16 + k * 20
+                if value:
+                    out += [bar(x, line, value * 250 / most, 14, engines[k][3]), text(x + value * 250 / most + 7, line + 12, f"{value:,}", c["ink"] if k == 0 else c["soft"], 13, 600 if k == 0 else 400)]
+                else:
+                    out.append(text(x + 6, line + 12, "not published", c["soft"], 11))
+        out.append(f'<path d="M{x} {top + 20}V{top + 2 * group + 2}" stroke="{c["axis"]}"/>')
+    foot = top + 2 * group + 34
+    out.append(text(left, foot, "RTX Spark N1X, Windows 11 ARM64, 23 December 2026. Forge and Basalt measured here; Nibbler by its author, eight clients on Nano with unpublished weights.", c["soft"], 12))
+    return page(left * 2 + column * 3 - 40, foot + 22, "Speed of Forge, Basalt 0.11.0 and Nibbler on the same chip", c, out)
 
 
 def banner(data: dict, c: dict) -> str:
