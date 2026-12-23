@@ -28,7 +28,13 @@ Coding agents on this laptop run into three walls:
 
 ## What's new
 
-22 December 2026, against the previous build:
+23 December 2026:
+
+- Agents that start together read their shared prompt once: 16 agents wait 3 s instead of 40 ([figures](#agents-that-start-together)).
+- Whole projects written by Mistral 5 Nano, judged by tests it never saw ([results](#real-projects)).
+- When your agent reads a file with numbered lines or wrapped in JSON and then rewrites it, the server can now copy from it again, so the rewrite comes out up to three times faster ([figures](#files-read-through-a-tool)).
+
+Earlier, 22 December 2026, against the previous build:
 
 - Editing a file is 1.2 to 1.7 times faster ([table](#benchmarks)).
 - Small tool results of waiting agents are read together. The wait for about 270 new tokens with 8 agents on Qwen4 went from 1.25 to 0.50 s; for about 210 with 6 agents on Nano, from 1.00 to 0.46 s.
@@ -43,7 +49,7 @@ One laptop: RTX Spark N1X, 128 GB of unified memory (64 for Windows, 64 for the 
 | Profile | Model | Pick it for | File on disk | Clients at once | Longest conversation |
 |---|---|---|---:|---:|---:|
 | `qwen4` | Qwen4-35B-A3B (Swift), 4-bit | speed, many agents | 32 GiB | 16 | 131,072 tokens |
-| `mistral5-nano` | Mistral 5 Nano 95B-A7B, 4-bit | the largest model | 57 GiB | 16 | 65,536 tokens |
+| `mistral5-nano` | Mistral 5 Nano 95B-A7B, 4-bit | the largest model | 57 GiB | 16 | 131,072 tokens |
 | `muse-glimmer-1.5` | Muse Glimmer 1.5 30B, 4-bit | the least memory | 18 GiB | 4 | 65,536 tokens |
 
 The last two columns are the limits set in [profiles/](profiles).
@@ -74,6 +80,65 @@ The number of clients is in brackets. The spread between runs of one build is ab
 - Nano's 5,046 comes from a later session than the rest of the table.
 - These figures were measured with Nano using all its experts.
 
+### Files read through a tool
+
+The engine writes fast when it can copy text it has already read. Agent tools break that copy: they number the lines of a file, or put it in JSON. The server now makes a clean copy of the file and the engine uses it **only to guess** what comes next. The model never reads it, and every guessed token is still checked. It is on by default; `--no-copy-sources` turns it off.
+
+For you: asking an agent to change a file it just read takes less time, as long as the answer repeats much of that file. New code is not faster.
+
+Whole files of 100 to 170 lines rewritten with one rename, one agent, tokens a second, 22 December build → with clean copies. Answer in plain text:
+
+| File as the agent read it | Qwen4 (3 files) | Mistral 5 Nano (2 files) | Muse Glimmer (2 files) |
+|---|---:|---:|---:|
+| Raw | 453 → 429 | 428 → 418 | 365 → 388 |
+| Numbered lines | 223 → **438** | | |
+| JSON and numbered lines (Hermes format) | 230 → **431** | 198 → **420** | 123 → **368** |
+
+Eight Qwen4 agents at once, Hermes format, from cold: 381 → **547** tokens a second in all.
+
+Answer saved through a `write_file` tool call, two files, reading included. The last step lets the engine copy in wide steps inside a tool call too:
+
+| | 22 December build | Clean copies | + wide copies in tool calls |
+|---|---:|---:|---:|
+| Qwen4 | 238 | 290 | **398** |
+| Mistral 5 Nano | 147 | 158 | **344** |
+| Muse Glimmer | | 140 | **253** |
+| Qwen4, four agents | | 455 | **616** |
+
+These are single A/B runs on one laptop, not the two alternated runs of the table above ([limits](docs/LIMITS.md#copies-from-files-read-through-tools)).
+
+Agents such as Pi show the model the raw file, then save the answer through a tool. Mistral 5 Nano writes that call in JSON, where the copy did not match until now: 177 → **349** tokens a second (two files, temperature 0; 340 and 353 at temperatures 0 and 1 in a later session).
+
+### Agents that start together
+
+A team of agents usually shares one long system prompt: the rules, the contract, the project's files. Until now each agent read all of it. Now the first one reads it and the others copy its memory. Mistral 5 Nano, every agent started at the same instant, wait before the first word:
+
+| Agents | Shared start | Before | Now |
+|---:|---:|---:|---:|
+| 8 | 4,900 tokens | 8.6–10.2 s | **1.6–2.7 s** |
+| 16 | 11,400 tokens | 40.2 s | **3.3 s** |
+
+To check that the copied memory is the right one, each agent had to find its own reference hidden in the shared text: 72 answers right out of 72, up to 37,600 tokens. Qwen4 could already do part of this.
+
+### Real projects
+
+Tokens a second are not a program that works. So we had Mistral 5 Nano write whole projects on the laptop, with [Pi](https://github.com/earendil-works/pi).
+
+**A shop's API.** A larger model wrote the contract and 12 tasks, Nano wrote all the code. 34 acceptance tests, never shown to the model, judge the result.
+
+| | 1: first try, 12 agents | 2: honest prompt, 12 agents | 3: shared types and new engine, 8 agents |
+|---|---:|---:|---:|
+| Time | 9 min 00 | 5 min 29 | **4 min 19** |
+| Model calls | 323 | 73 | **51** |
+| Tokens written | 112,000 | 69,000 | **57,000** |
+| Hidden tests passed | **34 of 34** | 32 of 34 | **34 of 34** |
+
+The biggest gain did not come from the engine. Our prompt promised the agents a terminal they did not have, so they read their own files again and again: 203 calls of 323. An honest prompt and a small `check` tool removed that. The two tests lost in the second run are one mistake: a shared type was missing from an agent's context, so the third run gives it to all of them. That run's code, the plan and the hidden tests are in [examples/coffee-api](examples/coffee-api).
+
+**A coffee shop's website, one sentence as input.** Nano planned it, then 8 agents wrote it: catalogue, filters, product page, cart, subscription, checkout. Fourth version, after we turned each defect we saw into an automatic check: 3 min 40, one build error it repaired alone.
+
+**More agents is not faster.** Nano writes 250 to 270 tokens a second in all, with 8 agents or 13. Above 8, each one just waits longer.
+
 ### Beside other projects
 
 Their figures come from their own pages, on other machines and prompts: read this table as an order of magnitude, not a ranking.
@@ -87,12 +152,13 @@ Their figures come from their own pages, on other machines and prompts: read thi
 
 ## Quality
 
-A faster kernel that changes the answers is a bug. There is one stated exception, the experts Nano skips. The checks:
+A faster kernel that changes the answers is a bug. There is one stated exception, the experts Nano skips. The models run at their publishers' sampling settings; the temperature 0 measurements are there to compare builds. The checks:
 
 | Check | Result | Command |
 |---|---|---|
 | Same words as the previous build, temperature 0, one client, every expert | identical on the 9 reference answers, 3 a model | |
-| 40 computed questions | Qwen4 40, Nano 40, Muse 39 | `tools/check_answers.py` |
+| Clean copies of read files, temperature 0 | plain-text answers identical; tool calls identical on Qwen4 and Muse, one character apart on one of Nano's four files | |
+| 40 computed questions | Qwen4 40, Muse 40, Nano 39 with every expert and 36 to 37 when it skips some (the default) | `tools/check_answers.py` |
 | 300 questions: math, knowledge, code run against tests, tool calls | Qwen4 280, Nano 276 | `tools/check_quality.py` |
 | The same 300, Nano skipping experts | 278: 5 right answers lost, 7 gained, no loss detected | `tools/check_quality.py` |
 

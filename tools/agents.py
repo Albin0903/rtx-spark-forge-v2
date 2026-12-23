@@ -25,8 +25,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import measure  # noqa: E402
 
 
+SAMPLING = {"temperature": 0}   # --temperature
+
+
 def stream(url: str, model: str, messages: list[dict], tokens: int, **more) -> dict:
-    body = {"model": model, "messages": messages, "max_tokens": tokens, "temperature": 0, "reasoning_effort": "none",
+    body = {"model": model, "messages": messages, "max_tokens": tokens, **SAMPLING, "reasoning_effort": "none",
             "stream": True, "stream_options": {"include_usage": True}, **more}
     request = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
     start, first, text, usage = time.time(), None, [], {}
@@ -113,11 +116,17 @@ def main() -> int:
     parser.add_argument("--result", type=int, default=1024, help="tokens of the tool result added for turn 2")
     parser.add_argument("--replay", type=Path, help="a folder with traces/*.jsonl: play these recorded tasks instead")
     parser.add_argument("--turns", type=int, default=0, help="with --replay, the first turns of each task only (0: all)")
+    parser.add_argument("--temperature", default="0", help="0 (greedy, the default), a number, or `model` for the model file's own sampling")
     parser.add_argument("--extra", action="append", default=[], metavar="NAME=VALUE", help="an environment variable for the engine")
     parser.add_argument("--set", action="append", default=[], metavar="KEY=JSON", help="change one setting of the profile's model")
     parser.add_argument("--trace", action="store_true")
     parser.add_argument("--top", type=int, default=20)
     args = parser.parse_args()
+    SAMPLING.clear()
+    if args.temperature != "0":
+        SAMPLING["seed"] = 7
+    if args.temperature != "model":
+        SAMPLING["temperature"] = float(args.temperature)
     profile = json.loads((measure.ROOT / "profiles" / f"{args.model}.json").read_text(encoding="utf-8"))
     for pair in args.set:
         key, value = pair.split("=", 1)

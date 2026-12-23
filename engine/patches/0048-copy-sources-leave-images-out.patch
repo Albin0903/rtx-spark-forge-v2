@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:50:44 +0100
+Subject: [PATCH] copy sources: leave images out
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ serve/copy_source.py            | 2 ++
+ serve/tests/test_copy_source.py | 6 ++++++
+ 2 files changed, 8 insertions(+)
+
+diff --git a/serve/copy_source.py b/serve/copy_source.py
+index 8e4d9e48b..f33740940 100644
+--- a/serve/copy_source.py
++++ b/serve/copy_source.py
+@@ -102,6 +102,8 @@ def _strings_of(node) -> list[str]:
+         if isinstance(item, str):
+             out.append(item)
+         elif isinstance(item, dict):
++            if "image" in str(item.get("type")):     # base64 would fill the budget in place of the files
++                continue
+             queue.extend(item.values())
+         elif isinstance(item, list):
+             queue.extend(item)
+diff --git a/serve/tests/test_copy_source.py b/serve/tests/test_copy_source.py
+index 8fa4b8758..468f274b2 100644
+--- a/serve/tests/test_copy_source.py
++++ b/serve/tests/test_copy_source.py
+@@ -33,6 +33,12 @@ def tool(content):
+ class CopySources(unittest.TestCase):
+     """copy_sources(): the cleaned text of a request's tool results."""
+ 
++    def test_images_and_giant_numbers_are_not_sources(self):
++        image = {"type": "image", "source": {"type": "base64", "data": "AAAA\nBBBB\nCCCC\nDDDD"}}
++        text = {"type": "text", "text": "1|a\n2|b\n3|c"}
++        self.assertEqual(copy_sources([{"role": "tool", "content": [image, text]}], 999), "a\nb\nc")
++        self.assertEqual(copy_sources([{"role": "tool", "content": "9" * 5000 + "|a"}], 999), "")
++
+     def test_every_numbered_format(self):
+         for numbered, code in (("1|a\n2|b\n3|c", "a\nb\nc"),
+                                ("1\ta\n2\tb\n3\tc", "a\nb\nc"),
+-- 
+2.56.0.windows.4
+

@@ -36,6 +36,12 @@ Being listed here does not mean that an author endorses this repository.
 | 0033 to 0044 | | this repository; the wide checks of copied tokens (0042 to 0044) follow the idea of [#3551](https://github.com/jesdga95/basalt/pull/3551), whose code is not used |
 | 0045 | | this repository |
 | 0046 | | this repository; the idea is from [sojufx](https://github.com/sojufx/Mistral5-NemoChonk-Nano-NVFP4-DGX-Spark) (Apache-2.0), whose code is not used |
+| 0047 to 0054 | | this repository |
+| 0055 | [e4f1b2f5e](https://github.com/jesdga95/basalt/commit/e4f1b2f5e) | @iulian-radu |
+| 0056 | [eee3d564f](https://github.com/jesdga95/basalt/commit/eee3d564f) | @danielc852 |
+| 0057 | [#4064](https://github.com/jesdga95/basalt/pull/4064) | @Rhonstin |
+| 0058 | [#3078](https://github.com/jesdga95/basalt/pull/3078) | @Noir-Lime |
+| 0059, 0060 | | this repository |
 
 ## Models
 

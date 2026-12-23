@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 23:13:14 +0100
+Subject: [PATCH] copy sources: also give the JSON form to a model whose calls
+ are JSON
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ serve/models/__init__.py        | 1 +
+ serve/models/mistral5.py        | 1 +
+ serve/service_prompt.py         | 4 ++++
+ serve/tests/test_copy_source.py | 6 ++++++
+ 4 files changed, 12 insertions(+)
+
+diff --git a/serve/models/__init__.py b/serve/models/__init__.py
+index e45cc8c16..bcfbe8629 100644
+--- a/serve/models/__init__.py
++++ b/serve/models/__init__.py
+@@ -31,6 +31,7 @@ class Dialect:
+     reasoning_ban = ""                      # token text banned via logit_bias after a forced close so thinking cannot reopen
+     forced_call_ends_reply = False          # a named tool_choice ends the reply after its one call
+     nothink_lead = ""                       # text between a no-thinking prompt and a forced call's opening
++    json_call_text = False                  # writes a call's text arguments JSON-escaped (copyref then holds both forms)
+     call_newlines = 2                       # newlines the model writes between its thinking and a call
+     image_pad = "<|image_pad|>"             # the prompt token that stands for one row of an image's embeddings
+     image_start = "<|vision_start|>"        # the token an image's pad run follows ("" : every pad is an image row)
+diff --git a/serve/models/mistral5.py b/serve/models/mistral5.py
+index 6cad30d94..6be7955ef 100644
+--- a/serve/models/mistral5.py
++++ b/serve/models/mistral5.py
+@@ -351,6 +351,7 @@ class Mistral5(Dialect):
+     stop_texts = (EOS,)
+     reasoning_close = THINK_END
+     reasoning_ban = THINK
++    json_call_text = True
+     call_newlines = 0
+     image_pad = IMAGE
+     image_start = ""                  # every [IMG] the template writes is a picture: the server expands it to its rows
+diff --git a/serve/service_prompt.py b/serve/service_prompt.py
+index 268da9c95..f5d5504c6 100644
+--- a/serve/service_prompt.py
++++ b/serve/service_prompt.py
+@@ -1,6 +1,7 @@
+ """A request's prompt: rendering, thinking switches, encoding, images and video, fitting, and its progress lines."""
+ from __future__ import annotations
+ 
++import json
+ import time
+ from pathlib import Path
+ 
+@@ -198,6 +199,9 @@ class ServicePrompt:
+         text = copy_source.copy_sources(messages, COPY_SOURCE_MAX_CHARS)
+         if not text:
+             return []
++        if self.dialect.json_call_text:
++            # the model writes a file into a call as JSON (`\n`, `\"`) and into its answer as it is: give both forms
++            text += "\n" + json.dumps(text, ensure_ascii=False)[1:-1]
+         with self.copyref_lock:
+             ids = self.copyref_cache.get(text)
+             if ids is not None:
+diff --git a/serve/tests/test_copy_source.py b/serve/tests/test_copy_source.py
+index 468f274b2..86926a8d5 100644
+--- a/serve/tests/test_copy_source.py
++++ b/serve/tests/test_copy_source.py
+@@ -137,6 +137,12 @@ class CopyrefIds(unittest.TestCase):
+         self.assertEqual(self.svc.copyref_ids(self.messages), list(b"a\nb\nc"))
+         self.assertEqual(self.svc.copyref_ids(tool("plain file\nwithout numbers")), [])
+ 
++    def test_a_model_that_writes_calls_as_json_gets_both_forms(self):
++        self.svc.dialect.json_call_text = True          # the instance's own attribute: other tests keep the class's
++        self.addCleanup(self.svc.dialect.__dict__.pop, "json_call_text", None)
++        self.assertEqual(bytes(self.svc.copyref_ids(tool('1|a "q"\n2|b\n3|c'))).decode(),
++                         'a "q"\nb\nc\na \\"q\\"\\nb\\nc')
++
+     def test_the_setting_turns_it_off(self):
+         svc = Service(self.engine, self.tok, TEMPLATE, copy_sources=False)
+         self.assertEqual(svc.copyref_ids(self.messages), [])
+-- 
+2.56.0.windows.4
+

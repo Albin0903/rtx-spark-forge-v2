@@ -1,0 +1,300 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bohdan Kikot <27205226+Rhonstin@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 23:31:47 +0200
+Subject: [PATCH] serve: a read that gave way keeps only the cells it has read
+ when the pool is short (#4064)
+
+(cherry picked from commit 231ceda8b7bbb3c4816a69661519a19012fd59c5)
+---
+ src/program/serve/session_pool.cpp         |  57 ++++++++-
+ src/program/serve/session_request_read.cpp |  12 +-
+ src/program/serve/session_runtime.hpp      |   3 +
+ tests/program/partial_owner_test.cpp       | 127 ++++++++++++++++++++-
+ 4 files changed, 186 insertions(+), 13 deletions(-)
+
+diff --git a/src/program/serve/session_pool.cpp b/src/program/serve/session_pool.cpp
+index 78567d204..42fc9c2c5 100644
+--- a/src/program/serve/session_pool.cpp
++++ b/src/program/serve/session_pool.cpp
+@@ -266,11 +266,44 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
+     return true;
+ }
+ 
++/// The slots other than b that hold a read that gave way (BYIELD) give the pool back the cells past the part they read:
++/// an admission backs its whole prompt, and the read's own backs the rest again when it goes on. True when cells left.
++bool SessionRuntime::pool_trim_partials(int b) {
++    bool left = false;
++    for (int i = 0; i < (int) bs.size(); ++i) {
++        const BSlot& sl = bs[(size_t) i];
++        if (i == b || !sl.partial || sl.active) continue;
++        basalt::model::ModelSession& s = *sessions_[(size_t) i];
++        const std::string held = s.kv_pool_line();
++        s.kv_trim((int64_t) sl.ids.size());
++        const std::string now = s.kv_pool_line();
++        if (now == held) continue;
++        basalt::log::info("basalt serve", "KV pool: slot %d keeps the %zu of %zu tokens its waiting read has read (%s)", i,
++                          sl.ids.size(), sl.partial_prompt.size(), now.c_str());
++        left = true;
++    }
++    return left;
++}
++
++/// The reads that gave way in the slots other than b become those slots' idle conversations, which the pool may move out
++/// (pool_idle); each request goes on from its part wherever that is by then. True when there was one.
++bool SessionRuntime::release_partials(int b) {
++    bool any = false;
++    for (int i = 0; i < (int) bs.size(); ++i) {
++        BSlot& sl = bs[(size_t) i];
++        if (i == b || !sl.partial || sl.active) continue;
++        sl.end_partial();
++        any = true;
++    }
++    return any;
++}
++
+ /// Slot `b`'s session backs `positions` positions; while the experts want room back (pool_yield) or the pool is short,
+-/// idle conversations (other than b's, the solo one only with `solo`) leave VRAM. Refused when none is left to go; an
+-/// error when a window beside one's write failed (pool_park). `force_yield`: a preempted slot resumes (it needs the cells,
+-/// not the experts' room): if the pool already backs it no idle conversation moves; otherwise eligible idle conversations
+-/// leave one at a time, stopping as soon as the back fits, before the short path offers every idle conversation.
++/// idle conversations (other than b's, the solo one only with `solo`) leave VRAM, a short pool taking first the cells a
++/// read that gave way has not reached (pool_trim_partials). Refused when none is left to go; an error when a window
++/// beside one's write failed (pool_park). `force_yield`: a preempted slot resumes (it needs the cells, not the experts'
++/// room): if the pool already backs it no idle conversation moves; otherwise eligible idle conversations leave one at a
++/// time, stopping as soon as the back fits, before the short path offers every idle conversation.
+ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool solo, bool force_yield) {
+     basalt::model::ModelSession& s = *sessions_[(size_t) b];
+     bool failed = false;
+@@ -306,6 +339,10 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
+         if (r.ok() && yielded) s.kv_room_take();
+         if (r.status != basalt::model::Status::Refused) return r;
+     }
++    if (pool_trim_partials(b)) {
++        r = s.kv_back(positions);
++        if (r.status != basalt::model::Status::Refused) return r;
++    }
+     bool noted = false;
+     for (const auto& idle : pool_idle(b, solo)) {
+         if (!noted) {
+@@ -326,6 +363,18 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
+     return r;
+ }
+ 
++/// The room of a batch admission's prompt and first window in slot `b`. Refused while running slots wait for room or none
++/// is left to take, but not before it asked preempt_for: one starved slot must not park every longer admission in BWAIT.
++/// With no slot running, whose end would give room back, the reads that gave way (to this very request, it may be) leave
++/// VRAM like idle conversations: waiting for one could have two of them wait for each other.
++basalt::model::Result SessionRuntime::pool_admit(int b, int64_t positions) {
++    basalt::model::Result r{basalt::model::Status::Refused, "running slots wait for room"};
++    if (pool_waiting() == 0) r = pool_back(b, positions, b != 0);
++    if (r.status == basalt::model::Status::Refused) r = preempt_for(b, positions, r);
++    if (r.status == basalt::model::Status::Refused && !batch_running() && release_partials(b)) r = pool_back(b, positions, b != 0);
++    return r;
++}
++
+ /// Before slot `b` backs `positions` positions: while the model's experts want room back (kv_room_wanted), idle
+ /// conversations other than b's leave VRAM, the longest idle first, so that cached KV never holds the card that the
+ /// experts give up to running conversations - each to RAM or the disk tier: one neither keeps stays (pool_park's
+diff --git a/src/program/serve/session_request_read.cpp b/src/program/serve/session_request_read.cpp
+index a7f708b50..424bb85b6 100644
+--- a/src/program/serve/session_request_read.cpp
++++ b/src/program/serve/session_request_read.cpp
+@@ -7,19 +7,14 @@
+ namespace basalt::program::serve {
+ 
+ // A request's prompt and first window backed from the KV pool before anything moves for it. A batch admission the pool
+-// cannot back, or one while running slots wait for room, answers BWAIT: the server keeps the request queued until a slot
+-// ends. Before giving up it still asks preempt_for, even while another slot waits for room: one starved slot must not
+-// park every longer admission in BWAIT.
++// cannot back (pool_admit) answers BWAIT while a slot runs: the server keeps the request queued until one ends.
+ Flow SessionRequest::admit_room() {
+     const int b = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot >= 0 ? runtime_.admit_slot : 0;
+     const int cap = ppl != nullptr ? max_verify_window() : max_window();
+     const int64_t want = std::min<int64_t>(n + cap, runtime_.o.max_context);
+     const bool batch = runtime_.admit_slot >= 0;
+-    basalt::model::Result r;
+     mark_first_phase(FirstTokenTiming::Other);
+-    if (batch && rt_.pool_waiting() > 0) r = {basalt::model::Status::Refused, "running slots wait for room"};
+-    else r = rt_.pool_back(b, want, b != 0);
+-    if (batch && r.status == basalt::model::Status::Refused) r = rt_.preempt_for(b, want, r);
++    const basalt::model::Result r = batch ? rt_.pool_admit(b, want) : rt_.pool_back(b, want, b != 0);
+     mark_first_phase(FirstTokenTiming::Kv);
+     if (r.ok()) {
+         runtime_.admit_backed = want;
+@@ -29,7 +24,8 @@ Flow SessionRequest::admit_room() {
+         std::printf("ERR %s\n", r.message.c_str());
+         return Flow::error;
+     }
+-    // nothing runs that could give room back and the idle conversations are out: the pool can never hold this prompt
++    // nothing runs that could give room back, the idle conversations and the reads that gave way are out: the pool can
++    // never hold this prompt
+     if (batch && rt_.batch_running()) {
+         basalt::log::info("basalt serve", "KV pool: a request of %lld tokens waits for slot %d (%s)", (long long) n, b, r.message.c_str());
+         std::printf("BWAIT %d\n", b);
+diff --git a/src/program/serve/session_runtime.hpp b/src/program/serve/session_runtime.hpp
+index a30c6fd67..a4e89ce5e 100644
+--- a/src/program/serve/session_runtime.hpp
++++ b/src/program/serve/session_runtime.hpp
+@@ -170,6 +170,9 @@ public:
+         return b >= 0 ? bs[(size_t) b].park_noted == bs[(size_t) b].idle_busy : solo_park_noted == solo_idle_busy;
+     }
+     bool pool_park(int b, bool yield, bool* failed = nullptr);
++    bool pool_trim_partials(int b);
++    bool release_partials(int b);
++    basalt::model::Result pool_admit(int b, int64_t positions);
+     basalt::model::Result pool_back(int b, int64_t positions, bool solo, bool force_yield = false);
+     bool pool_yield(int b, int64_t positions, bool solo, bool& failed);
+     bool expire_idle_conversations() override;
+diff --git a/tests/program/partial_owner_test.cpp b/tests/program/partial_owner_test.cpp
+index 94cb76916..73f221184 100644
+--- a/tests/program/partial_owner_test.cpp
++++ b/tests/program/partial_owner_test.cpp
+@@ -2,9 +2,11 @@
+ // the KV pool does not offer the slot while that request holds its prompt, under its own handle or a new one after a
+ // wait for room, and a PFREE of another prompt or of none leaves it waiting. Once the server frees the request's
+ // prompt (the client left), the part read is an idle conversation the pool and the idle expiry may take, even when
+-// newer prompts had pushed that prompt out.
++// newer prompts had pushed that prompt out. A request the pool cannot back beside a read that gave way takes the cells
++// that read has not reached, then the read's own; it is refused only when the pool cannot hold it alone.
+ #include "session_runtime.hpp"
+ 
++#include <algorithm>
+ #include <chrono>
+ #include <cstdio>
+ #include <memory>
+@@ -120,9 +122,132 @@ void test_released_when_its_prompt_was_pushed_out() {
+     CHECK(h.offered() == (std::vector<int>{1, 2}));
+ }
+ 
++/// A pool of `room` positions; each session backs its cells from it.
++struct FakePool {
++    int64_t room = 0;
++    std::vector<int64_t> backed;
++    int64_t used_beside(int b) const {
++        int64_t n = 0;
++        for (int i = 0; i < (int) backed.size(); ++i) n += i == b ? 0 : backed[(size_t) i];
++        return n;
++    }
++};
++
++struct PoolSession final : basalt::model::ModelSession {
++    FakePool& pool;
++    int slot;
++    PoolSession(FakePool& p, int b) : pool(p), slot(b) {}
++    basalt::model::Result decode_window(const basalt::model::DecodeRequest&) override { return {}; }
++    basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest&) override { return {}; }
++    basalt::model::Result kv_back(int64_t positions) override {
++        int64_t& mine = pool.backed[(size_t) slot];
++        if (pool.used_beside(slot) + positions > pool.room) return {basalt::model::Status::Refused, "no room"};
++        mine = std::max(mine, positions);
++        return {};
++    }
++    void kv_trim(int64_t positions) override {
++        pool.backed[(size_t) slot] = std::min(pool.backed[(size_t) slot], positions);
++    }
++    int kv_fits_after(int64_t positions, const basalt::model::ModelSession& freed) override {
++        const int64_t gone = pool.backed[(size_t) static_cast<const PoolSession&>(freed).slot];
++        return pool.used_beside(slot) - gone + positions <= pool.room;
++    }
++    std::string kv_pool_line() const override { return "slot backs " + std::to_string(pool.backed[(size_t) slot]); }
++};
++
++/// Slot 1 holds a read of `total` tokens that gave way at `read`, its whole prompt backed; a request asks for slot 0.
++struct PoolHarness {
++    basalt::program::CommonOptions opts;
++    basalt::core::ModelFile model_file;
++    std::string err;
++    FakePool pool;
++    basalt::model::Started started;
++    std::unique_ptr<SessionRuntime> rt;
++
++    PoolHarness(int64_t room, int64_t read, int64_t total) {
++        opts.batch = 3;
++        opts.max_context = 1000;
++        opts.conversation_cache_mib = 0;
++        opts.conversation_cache_slots = 0;
++        opts.conversation_cache_min_tokens = 100000;   // a conversation that leaves VRAM is dropped: no cells to copy here
++        pool.room = room;
++        pool.backed = {0, total, 0};
++        started.model = std::make_unique<FakeModel>();
++        for (int b = 0; b < 3; ++b) started.sessions.push_back(std::make_unique<PoolSession>(pool, b));
++        rt = std::make_unique<SessionRuntime>(opts, model_file, err, started);
++        rt->bs.resize(3);
++        gave_way(1, read, total);
++    }
++
++    void gave_way(int b, int64_t read, int64_t total) {
++        Runtime::BSlot& sl = rt->bs[(size_t) b];
++        sl.cached = sl.partial = sl.partial_from0 = true;
++        sl.ids.assign((size_t) read, b);
++        sl.partial_prompt.assign((size_t) total, b);
++        sl.partial_owner = rt->hold_prompt({sl.partial_prompt, false});
++        pool.backed[(size_t) b] = total;
++    }
++
++    bool admit(int b, int64_t positions) { return rt->pool_admit(b, positions).ok(); }
++};
++
++void test_a_request_takes_the_cells_a_read_has_not_reached() {
++    PoolHarness h(/*room=*/500, /*read=*/200, /*total=*/470);
++    CHECK(h.admit(0, 230));
++    CHECK(h.rt->bs[1].partial && h.rt->bs[1].cached);   // the read waits on, its part in VRAM
++    CHECK(h.pool.backed[1] == 200);
++    CHECK(h.pool.backed[0] == 230);
++}
++
++void test_a_read_keeps_its_cells_while_the_pool_has_room() {
++    PoolHarness h(/*room=*/800, /*read=*/200, /*total=*/470);
++    CHECK(h.admit(0, 230));
++    CHECK(h.rt->bs[1].partial);
++    CHECK(h.pool.backed[1] == 470);
++}
++
++void test_a_part_read_leaves_when_nothing_runs() {
++    PoolHarness h(/*room=*/500, /*read=*/400, /*total=*/470);
++    CHECK(h.admit(0, 230));
++    CHECK(!h.rt->bs[1].partial && !h.rt->bs[1].cached);
++    CHECK(h.pool.backed[1] == 0);
++}
++
++void test_a_part_read_stays_while_a_slot_runs() {
++    PoolHarness h(/*room=*/500, /*read=*/200, /*total=*/400);
++    h.rt->bs[2].active = true;
++    h.rt->bs[2].p = 100;
++    h.pool.backed[2] = 100;
++    CHECK(!h.admit(0, 230));   // it waits: slot 2's end gives room back
++    CHECK(h.rt->bs[1].partial && h.rt->bs[1].cached);
++    CHECK(h.pool.backed[1] == 200);
++}
++
++void test_two_reads_that_gave_way_do_not_block_each_other() {
++    PoolHarness h(/*room=*/500, /*read=*/300, /*total=*/470);
++    h.pool.backed[1] = 300;
++    h.gave_way(0, 200, 220);
++    h.pool.backed[0] = 200;
++    CHECK(h.admit(1, 470));   // the longer read goes on: the other's part leaves
++    CHECK(h.rt->bs[1].partial);                // its own part is still its own
++    CHECK(!h.rt->bs[0].cached);
++}
++
++void test_a_prompt_over_the_pool_is_refused() {
++    PoolHarness h(/*room=*/500, /*read=*/200, /*total=*/470);
++    CHECK(!h.admit(0, 600));
++    CHECK(h.pool.backed[0] == 0);
++}
++
+ }  // namespace
+ 
+ int main() {
++    test_a_request_takes_the_cells_a_read_has_not_reached();
++    test_a_read_keeps_its_cells_while_the_pool_has_room();
++    test_a_part_read_leaves_when_nothing_runs();
++    test_a_part_read_stays_while_a_slot_runs();
++    test_two_reads_that_gave_way_do_not_block_each_other();
++    test_a_prompt_over_the_pool_is_refused();
+     test_released_when_its_request_leaves();
+     test_kept_while_its_request_holds_the_prompt();
+     test_released_when_its_prompt_was_pushed_out();
+-- 
+2.56.0.windows.4
+

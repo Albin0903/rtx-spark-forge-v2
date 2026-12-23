@@ -28,7 +28,13 @@ Les agents de code se heurtent à trois murs sur ce portable :
 
 ## Nouveautés
 
-22 décembre 2026, par rapport à la version précédente :
+23 décembre 2026 :
+
+- Les agents lancés ensemble lisent leur début commun une seule fois : 16 agents attendent 3 s au lieu de 40 ([chiffres](#agents-lancés-ensemble)).
+- Des projets entiers écrits par Mistral 5 Nano, jugés par des tests qu'il n'a jamais vus ([résultats](#vrais-projets)).
+- Quand votre agent lit un fichier aux lignes numérotées ou emballé dans du JSON puis le réécrit, le serveur peut de nouveau le recopier, et la réécriture sort jusqu'à trois fois plus vite ([chiffres](#fichiers-lus-par-un-outil)).
+
+Avant, le 22 décembre 2026, par rapport à la version précédente :
 
 - La modification d'un fichier est de 1,2 à 1,7 fois plus rapide ([tableau](#mesures)).
 - Les petits résultats d'outils des agents en attente sont lus ensemble. L'attente pour environ 270 nouveaux jetons à 8 agents sur Qwen4 passe de 1,25 à 0,50 s ; pour environ 210 jetons à 6 agents sur Nano, de 1,00 à 0,46 s.
@@ -43,7 +49,7 @@ Un seul portable : RTX Spark N1X, 128 Go de mémoire unifiée (64 pour Windows, 
 | Profil | Modèle | À choisir pour | Fichier sur disque | Clients en même temps | Conversation la plus longue |
 |---|---|---|---:|---:|---:|
 | `qwen4` | Qwen4-35B-A3B (Swift), 4 bits | la vitesse, beaucoup d'agents | 32 Gio | 16 | 131 072 jetons |
-| `mistral5-nano` | Mistral 5 Nano 95B-A7B, 4 bits | le plus grand modèle | 57 Gio | 16 | 65 536 jetons |
+| `mistral5-nano` | Mistral 5 Nano 95B-A7B, 4 bits | le plus grand modèle | 57 Gio | 16 | 131 072 jetons |
 | `muse-glimmer-1.5` | Muse Glimmer 1.5 30B, 4 bits | le moins de mémoire | 18 Gio | 4 | 65 536 jetons |
 
 Les deux dernières colonnes sont les limites réglées dans [profiles/](profiles).
@@ -74,6 +80,65 @@ Le nombre de clients est entre parenthèses. L'écart entre deux passages d'une 
 - La lecture de Nano (5 046) vient d'une séance plus récente que le reste du tableau.
 - Ces mesures ont été faites avec tous les experts de Nano.
 
+### Fichiers lus par un outil
+
+Le moteur écrit vite quand il peut recopier un texte déjà lu. Les outils des agents cassent cette copie : ils numérotent les lignes d'un fichier, ou le mettent dans du JSON. Le serveur prépare maintenant une copie propre du fichier, et le moteur s'en sert **seulement pour deviner** la suite. Le modèle ne la lit jamais, et chaque jeton deviné reste vérifié. C'est activé par défaut ; `--no-copy-sources` le coupe.
+
+Pour vous : demander à un agent de modifier un fichier qu'il vient de lire prend moins de temps, tant que la réponse en reprend une bonne partie. Le code neuf n'est pas plus rapide.
+
+Fichiers de 100 à 170 lignes réécrits en entier avec un renommage, un agent, en jetons par seconde, version du 22 décembre → avec copie propre. Réponse en texte :
+
+| Fichier tel que l'agent l'a lu | Qwen4 (3 fichiers) | Mistral 5 Nano (2 fichiers) | Muse Glimmer (2 fichiers) |
+|---|---:|---:|---:|
+| Brut | 453 → 429 | 428 → 418 | 365 → 388 |
+| Lignes numérotées | 223 → **438** | | |
+| JSON et numéros (format Hermes) | 230 → **431** | 198 → **420** | 123 → **368** |
+
+Huit agents Qwen4 à la fois, format Hermes, à froid : 381 → **547** jetons par seconde au total.
+
+Réponse enregistrée par un appel d'outil `write_file`, deux fichiers, lecture comprise. La dernière étape permet aussi au moteur de recopier par grands pas pendant un appel d'outil :
+
+| | Version du 22 décembre | Copie propre | + grands pas dans les appels d'outils |
+|---|---:|---:|---:|
+| Qwen4 | 238 | 290 | **398** |
+| Mistral 5 Nano | 147 | 158 | **344** |
+| Muse Glimmer | | 140 | **253** |
+| Qwen4, quatre agents | | 455 | **616** |
+
+Ce sont des mesures A/B simples sur un seul portable, pas les deux passages alternés du tableau précédent ([limites](docs/LIMITS.md#copies-from-files-read-through-tools), en anglais).
+
+Des agents comme Pi montrent au modèle le fichier brut, puis enregistrent la réponse par un outil. Mistral 5 Nano écrit cet appel en JSON, où la copie ne se reconnaissait pas : 177 → **349** jetons par seconde (deux fichiers, température 0 ; 340 et 353 aux températures 0 et 1 lors d'une autre séance).
+
+### Agents lancés ensemble
+
+Une équipe d'agents partage souvent un long début : les règles, le contrat, les fichiers du projet. Jusqu'ici, chaque agent le lisait en entier. Maintenant le premier le lit et les autres recopient sa mémoire. Mistral 5 Nano, tous les agents lancés au même instant, attente avant le premier mot :
+
+| Agents | Début commun | Avant | Maintenant |
+|---:|---:|---:|---:|
+| 8 | 4 900 jetons | 8,6–10,2 s | **1,6–2,7 s** |
+| 16 | 11 400 jetons | 40,2 s | **3,3 s** |
+
+Pour vérifier que la mémoire recopiée est la bonne, chaque agent devait retrouver sa propre référence cachée dans le texte commun : 72 réponses justes sur 72, jusqu'à 37 600 jetons. Qwen4 savait déjà le faire en partie.
+
+### Vrais projets
+
+Des jetons par seconde ne font pas un programme qui marche. Nous avons donc fait écrire des projets entiers à Mistral 5 Nano sur le portable, avec [Pi](https://github.com/earendil-works/pi).
+
+**L'API d'une boutique.** Un modèle plus gros a écrit le contrat et 12 tâches, Nano a écrit tout le code. 34 tests d'acceptation, jamais montrés au modèle, jugent le résultat.
+
+| | 1 : premier essai, 12 agents | 2 : consigne honnête, 12 agents | 3 : types partagés et nouveau moteur, 8 agents |
+|---|---:|---:|---:|
+| Durée | 9 min 00 | 5 min 29 | **4 min 19** |
+| Appels au modèle | 323 | 73 | **51** |
+| Jetons écrits | 112 000 | 69 000 | **57 000** |
+| Tests cachés réussis | **34 sur 34** | 32 sur 34 | **34 sur 34** |
+
+Le plus gros gain ne vient pas du moteur. Notre consigne promettait aux agents un terminal qu'ils n'avaient pas : ils relisaient leurs fichiers en boucle, 203 appels sur 323. Une consigne honnête et un petit outil `check` ont suffi. Les deux tests perdus au deuxième passage sont une seule erreur : un type partagé manquait dans le contexte d'un agent ; le troisième passage le donne à tous. Le code de ce passage, le plan et les tests cachés sont dans [examples/coffee-api](examples/coffee-api).
+
+**Le site d'une boutique de café, une phrase au départ.** Nano l'a planifié, puis 8 agents l'ont écrit : catalogue, filtres, fiche, panier, abonnement, commande. Quatrième version, après avoir changé chaque défaut vu en contrôle automatique : 3 min 40, une erreur de compilation réparée seul.
+
+**Plus d'agents ne va pas plus vite.** Nano écrit 250 à 270 jetons par seconde au total, à 8 agents comme à 13. Au-delà de 8, chacun attend simplement davantage.
+
 ### À côté d'autres projets
 
 Leurs chiffres viennent de leurs propres pages, sur d'autres machines et d'autres textes : ce tableau donne un ordre de grandeur, pas un classement.
@@ -87,12 +152,13 @@ Leurs chiffres viennent de leurs propres pages, sur d'autres machines et d'autre
 
 ## Qualité
 
-Un noyau plus rapide qui change les réponses est un bug. Il y a une exception, annoncée : les experts que Nano saute. Les contrôles :
+Un noyau plus rapide qui change les réponses est un bug. Il y a une exception, annoncée : les experts que Nano saute. Les modèles tournent aux réglages d'échantillonnage de leurs éditeurs ; les mesures à température 0 servent à comparer les versions. Les contrôles :
 
 | Contrôle | Résultat | Commande |
 |---|---|---|
 | Mêmes mots que la version précédente, température 0, un client, tous les experts | identiques sur les 9 réponses de référence, 3 par modèle | |
-| 40 questions dont la réponse se calcule | Qwen4 40, Nano 40, Muse 39 | `tools/check_answers.py` |
+| Copie propre des fichiers lus, température 0 | réponses en texte identiques ; appels d'outils identiques sur Qwen4 et Muse, un caractère d'écart sur un des quatre fichiers de Nano | |
+| 40 questions dont la réponse se calcule | Qwen4 40, Muse 40, Nano 39 avec tous ses experts et 36 à 37 quand il en saute (réglage par défaut) | `tools/check_answers.py` |
 | 300 questions : maths, connaissances, code exécuté contre des tests, appels d'outils | Qwen4 280, Nano 276 | `tools/check_quality.py` |
 | Les mêmes 300, Nano sautant des experts | 278 : 5 bonnes réponses perdues, 7 gagnées, aucune perte détectée | `tools/check_quality.py` |
 

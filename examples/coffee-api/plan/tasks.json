@@ -1,0 +1,131 @@
+[
+ {
+  "id": "money",
+  "title": "Montants",
+  "depends_on": [],
+  "files": [
+   "src/money.ts",
+   "tests/money.test.ts"
+  ],
+  "prompt": "Écris `src/money.ts` exactement selon sa section du contrat (chaque règle compte, relis-la avant de finir), puis `tests/money.test.ts` qui couvre chaque règle et ses cas limites. Lance `node --test tests/money.test.ts` et corrige jusqu'au succès."
+ },
+ {
+  "id": "catalog",
+  "title": "Recherche du catalogue",
+  "depends_on": [],
+  "files": [
+   "src/catalog.ts",
+   "tests/catalog.test.ts"
+  ],
+  "prompt": "Écris `src/catalog.ts` exactement selon sa section du contrat (chaque règle compte, relis-la avant de finir), puis `tests/catalog.test.ts` qui couvre chaque règle et ses cas limites. Lance `node --test tests/catalog.test.ts` et corrige jusqu'au succès."
+ },
+ {
+  "id": "inventory",
+  "title": "Stock et réservations",
+  "depends_on": [],
+  "files": [
+   "src/inventory.ts",
+   "tests/inventory.test.ts"
+  ],
+  "prompt": "Écris `src/inventory.ts` exactement selon sa section du contrat (chaque règle compte, relis-la avant de finir), puis `tests/inventory.test.ts` qui couvre chaque règle et ses cas limites. Lance `node --test tests/inventory.test.ts` et corrige jusqu'au succès."
+ },
+ {
+  "id": "cart",
+  "title": "Panier",
+  "depends_on": [],
+  "files": [
+   "src/cart.ts",
+   "tests/cart.test.ts"
+  ],
+  "prompt": "Écris `src/cart.ts` exactement selon sa section du contrat (chaque règle compte, relis-la avant de finir), puis `tests/cart.test.ts` qui couvre chaque règle et ses cas limites. Lance `node --test tests/cart.test.ts` et corrige jusqu'au succès."
+ },
+ {
+  "id": "promo",
+  "title": "Codes promo",
+  "depends_on": [],
+  "files": [
+   "src/promo.ts",
+   "tests/promo.test.ts"
+  ],
+  "prompt": "Écris `src/promo.ts` exactement selon sa section du contrat (chaque règle compte, relis-la avant de finir), puis `tests/promo.test.ts` qui couvre chaque règle et ses cas limites. Lance `node --test tests/promo.test.ts` et corrige jusqu'au succès."
+ },
+ {
+  "id": "shipping",
+  "title": "Livraison",
+  "depends_on": [],
+  "files": [
+   "src/shipping.ts",
+   "tests/shipping.test.ts"
+  ],
+  "prompt": "Écris `src/shipping.ts` exactement selon sa section du contrat (chaque règle compte, relis-la avant de finir), puis `tests/shipping.test.ts` qui couvre chaque règle et ses cas limites. Lance `node --test tests/shipping.test.ts` et corrige jusqu'au succès."
+ },
+ {
+  "id": "orders",
+  "title": "Commandes",
+  "depends_on": [],
+  "files": [
+   "src/orders.ts",
+   "tests/orders.test.ts"
+  ],
+  "prompt": "Écris `src/orders.ts` exactement selon sa section du contrat (chaque règle compte, relis-la avant de finir), puis `tests/orders.test.ts` qui couvre chaque règle et ses cas limites. Lance `node --test tests/orders.test.ts` et corrige jusqu'au succès."
+ },
+ {
+  "id": "subscriptions",
+  "title": "Abonnements",
+  "depends_on": [],
+  "files": [
+   "src/subscriptions.ts",
+   "tests/subscriptions.test.ts"
+  ],
+  "prompt": "Écris `src/subscriptions.ts` exactement selon sa section du contrat (chaque règle compte, relis-la avant de finir), puis `tests/subscriptions.test.ts` qui couvre chaque règle et ses cas limites. Lance `node --test tests/subscriptions.test.ts` et corrige jusqu'au succès."
+ },
+ {
+  "id": "csv",
+  "title": "CSV",
+  "depends_on": [],
+  "files": [
+   "src/csv.ts",
+   "tests/csv.test.ts"
+  ],
+  "prompt": "Écris `src/csv.ts` exactement selon sa section du contrat (chaque règle compte, relis-la avant de finir), puis `tests/csv.test.ts` qui couvre chaque règle et ses cas limites. Lance `node --test tests/csv.test.ts` et corrige jusqu'au succès."
+ },
+ {
+  "id": "router",
+  "title": "Routeur",
+  "depends_on": [],
+  "files": [
+   "src/router.ts",
+   "tests/router.test.ts"
+  ],
+  "prompt": "Écris `src/router.ts` exactement selon sa section du contrat (chaque règle compte, relis-la avant de finir), puis `tests/router.test.ts` qui couvre chaque règle et ses cas limites. Lance `node --test tests/router.test.ts` et corrige jusqu'au succès."
+ },
+ {
+  "id": "store",
+  "title": "Stockage JSON",
+  "depends_on": [],
+  "files": [
+   "src/store.ts",
+   "tests/store.test.ts"
+  ],
+  "prompt": "Écris `src/store.ts` exactement selon sa section du contrat (chaque règle compte, relis-la avant de finir), puis `tests/store.test.ts` qui couvre chaque règle et ses cas limites. Lance `node --test tests/store.test.ts` et corrige jusqu'au succès."
+ },
+ {
+  "id": "api",
+  "title": "Assemblage de l'API",
+  "depends_on": [
+   "catalog",
+   "inventory",
+   "cart",
+   "promo",
+   "shipping",
+   "orders",
+   "router",
+   "money"
+  ],
+  "files": [
+   "src/api.ts",
+   "tests/api.test.ts"
+  ],
+  "prompt": "Écris `src/api.ts` selon sa section du contrat, en utilisant les modules déjà écrits (lis-les d'abord, ne les modifie pas), puis `tests/api.test.ts` (devis avec remise et livraison, commande, paiement, annulation, stock épuisé, 404). Lance `node --test tests/api.test.ts` et corrige jusqu'au succès."
+ }
+]

@@ -6,5 +6,21 @@
     {"title": "Editing code, one client", "unit": "tokens/s", "rows": [["Qwen4-35B-A3B (Swift)", 328, 526], ["Muse Glimmer 1.5 30B", 162, 255], ["Mistral 5 Nano 95B", 153, 251]]},
     {"title": "Reading a 16K prompt", "unit": "tokens/s", "rows": [["Qwen4-35B-A3B (Swift)", 7593, 8097], ["Muse Glimmer 1.5 30B", 3256, 3231], ["Mistral 5 Nano 95B", 4564, 5046]]},
     {"title": "Writing free text, one client", "unit": "tokens/s", "rows": [["Qwen4-35B-A3B (Swift)", 179, 182], ["Muse Glimmer 1.5 30B", 71, 71], ["Mistral 5 Nano 95B", 116, 119]]}
-  ]
+  ],
+  "copy_sources": {
+    "measured": "22 and 23 December 2026",
+    "unit": "tokens/s",
+    "text_reply_one_agent": {
+      "columns": ["22 December build", "clean copies"],
+      "rows": [["Qwen4-35B-A3B (Swift)", "raw", 453, 429], ["Qwen4-35B-A3B (Swift)", "numbered", 223, 438], ["Qwen4-35B-A3B (Swift)", "hermes", 230, 431],
+        ["Mistral 5 Nano 95B", "raw", 428, 418], ["Mistral 5 Nano 95B", "hermes", 198, 420],
+        ["Muse Glimmer 1.5 30B", "raw", 365, 388], ["Muse Glimmer 1.5 30B", "hermes", 123, 368]]
+    },
+    "text_reply_eight_agents": {"model": "Qwen4-35B-A3B (Swift)", "before": 381, "now": 547},
+    "tool_call": {
+      "columns": ["22 December build", "clean copies", "wide copies in tool calls"],
+      "rows": [["Qwen4-35B-A3B (Swift)", 1, 238, 290, 398], ["Mistral 5 Nano 95B", 1, 147, 158, 344],
+        ["Muse Glimmer 1.5 30B", 1, null, 140, 253], ["Qwen4-35B-A3B (Swift)", 4, null, 455, 616]]
+    }
+  }
 }

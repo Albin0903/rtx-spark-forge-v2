@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: danielc852 <202391548+danielc852@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:20:03 +0800
+Subject: [PATCH] serve: count batch tokens per admission and reject incomplete
+ slot replies
+
+Count from the start of this BGEN because another request can replace the BADM result once the control channel is released. Check the count against BDONE and report an unexpected cancellation as an engine error so a short reply does not look like a token limit.
+
+Refs #3698
+
+(cherry picked from commit eee3d564f86cb199632d4a77be7b6cd68f20990f)
+---
+ serve/engine/process_batch.py            | 23 ++++++----
+ serve/engine/process_control.py          |  2 +-
+ serve/tests/test_progress_watchdog.py    |  2 +-
+ serve/tests/test_resume_effective_cap.py | 57 ++++++++++++++++++++++++
+ 4 files changed, 74 insertions(+), 10 deletions(-)
+
+diff --git a/serve/engine/process_batch.py b/serve/engine/process_batch.py
+index 18e535eb1..29285904f 100644
+--- a/serve/engine/process_batch.py
++++ b/serve/engine/process_batch.py
+@@ -5,7 +5,7 @@ import queue
+ import time
+ 
+ from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
+-from serve.engine.errors import EngineDied
++from serve.engine.errors import EngineDied, EngineError
+ from serve.engine.process_control import DeadlinePassed, ProgressDeadline, ProgressPump, _NO_LINE
+ from serve.prompt import PromptText, room_error
+ 
+@@ -113,7 +113,7 @@ class EngineBatch:
+         if not ok:
+             return
+         holding, born = True, self.gen                  # born: engine generation holding the control lines
+-        slot, slot_gen, gen0, reserved, reserved_gen = None, None, None, None, None
++        slot, slot_gen, reserved, reserved_gen = None, None, None, None
+         solo_slot, run0, admit0, run_size, ctl_epoch = None, 0, 0, 0, 0
+         phase = "none"            # solo -> admit -> slot; "none" once the engine is done with it
+         stop_sent = False
+@@ -420,8 +420,6 @@ class EngineBatch:
+                     self._carry_run(carry, first, last0, True)
+                     stamp_eff()
+                     return
+-                notok = bool(self._ctl_result and len(self._ctl_result) > 2 and self._ctl_result[2])
+-                gen0 = len(out) if notok else len(out) - 1  # the admission's token, if any; the slot feeds it first
+                 going_solo = False
+                 slot_lp: list = []                       # BP lines waiting for their BT line
+                 proc, q = self.proc, self.slot_q[slot]
+@@ -477,12 +475,21 @@ class EngineBatch:
+                         f = line.split()
+                         self._note_bdone(slot, f)
+                         self._bdone_last(f)
++                        # BDONE includes the admission's token, if any. The control channel may already
++                        # belong to another request, so count from this BGEN, including any T before BADM.
++                        received = len(out) - admit0
++                        if len(f) < 4 or not f[2].isdigit():
++                            raise EngineError(f"slot {slot} sent an invalid BDONE")
++                        if not cancel.is_set() and f[3] not in ("error", "room"):
++                            if int(f[2]) != received:
++                                raise EngineError(f"slot {slot} ended with {f[3]} after {f[2]} tokens, received {received}")
++                            if f[3] == "cancel" and not (stop_sent or going_solo):
++                                raise EngineError(f"slot {slot} cancelled without BSTOP after {received} tokens")
+                         # the slot holds the prompt and every token fed (all but the last)
+-                        self._hold(slot, size() + len(out) - gen0 - 1 if len(out) > gen0 else 0,
+-                                   cancelled=cancel.is_set())
++                        self._hold(slot, size() + received - 1 if received else 0, cancelled=cancel.is_set())
+                         note(slot)
+                         self.stamp_slot(stamps, slot)       # this request's next pass looks for its conversation here
+-                        again = (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < cap_limit
++                        again = (going_solo and f[3] == "cancel" and not cancel.is_set() and len(out) < cap_limit
+                                  and not (out and out[-1] in self.eos_ids())
+                                  and not (stop_soon is not None and stop_soon.is_set()))
+                         self._carry_run(carry, first, last0, not again)
+@@ -495,7 +502,7 @@ class EngineBatch:
+                                 with self.slot_cv:
+                                     self.slot_busy[slot] = False
+                                     self.slot_cv.notify_all()
+-                            slot, slot_gen, gen0 = None, None, None
++                            slot, slot_gen = None, None
+                             extra, left = list(out), cap_limit - len(out)
+                             solo_again += 1
+                             break
+diff --git a/serve/engine/process_control.py b/serve/engine/process_control.py
+index b007485c4..7e76c4940 100644
+--- a/serve/engine/process_control.py
++++ b/serve/engine/process_control.py
+@@ -599,7 +599,7 @@ class EngineControl:
+                     f = line.split()
+                     # BADM <slot> 1: continues, the admission's token already sent; 2: continues, no token yet (the slot's
+                     # first window makes it); 0: done
+-                    self._ctl_result = ("badm", len(f) >= 3 and f[2] in ("1", "2"), len(f) >= 3 and f[2] == "2")
++                    self._ctl_result = ("badm", len(f) >= 3 and f[2] in ("1", "2"))
+                     return
+                 elif line.startswith("YIELDED "):            # <slot> <tokens read> after BYIELD
+                     f = line.split()
+diff --git a/serve/tests/test_progress_watchdog.py b/serve/tests/test_progress_watchdog.py
+index ca942ddd0..f3638d70a 100644
+--- a/serve/tests/test_progress_watchdog.py
++++ b/serve/tests/test_progress_watchdog.py
+@@ -520,7 +520,7 @@ class BatchReaderTest(unittest.TestCase):
+ 
+     def test_bt_across_the_old_deadline_then_a_short_idle_completes(self):
+         clock = FakeClock()
+-        q = IdleThenQueue(["BT 0 90", "BDONE 0 10 stop"], tick=0.2, idle=2, idle_tick=0.05, clock=clock)
++        q = IdleThenQueue(["BT 0 90", "BDONE 0 1 stop"], tick=0.2, idle=2, idle_tick=0.05, clock=clock)
+         e = self._engine(q)
+         e.batch_progress = 0.0                 # the per-request clock.window(), not shared progress, must clear the latch
+         with mock.patch("time.monotonic", clock):
+diff --git a/serve/tests/test_resume_effective_cap.py b/serve/tests/test_resume_effective_cap.py
+index bf7730257..32f570a5d 100644
+--- a/serve/tests/test_resume_effective_cap.py
++++ b/serve/tests/test_resume_effective_cap.py
+@@ -7,6 +7,7 @@ import unittest
+ from pathlib import Path
+ from types import SimpleNamespace
+ 
++from serve.engine.errors import EngineError
+ from serve.engine.mock import MockEngine
+ from serve.engine.process import ProcessEngine
+ from serve.engine.slots import AdmissionQueue
+@@ -244,6 +245,62 @@ class ResumeProtocolTests(unittest.TestCase):
+         self.assertEqual(eng.last["effective_prompt"], 140)
+         self.assertEqual(eng.last["effective_cap"], 8044)
+ 
++    def slot_run(self, mode, tokens, produced, reason, *, cap=128, soft=None):
++        eng = _bare_process_engine(batch=2)
++        eng.info["continuous"] = 1
++        eng.slot_busy[0] = True
++        del eng._hold  # use the real slot accounting
++        release = eng._release_control
++
++        def handoff():
++            release()
++            # A different admission can finish before this slot drains.
++            eng.lines.put(f"BADM 0 {3 - mode}")
++            list(eng._control(threading.Event(), self.fail))
++
++        def send(cmd, **kwargs):
++            eng._sent.append(cmd)
++            if cmd.startswith("PMATCH "):
++                eng.lines.put("PMATCH 1 0:0 0:0")
++            elif cmd.startswith("BGEN "):
++                if mode == 1:
++                    eng.lines.put("T 65")
++                eng.lines.put(f"DONE {2 - mode} 3 1.0 0.0 length 0 0 0")
++                eng.lines.put(f"BADM 1 {mode}")
++                if tokens:
++                    eng.slot_q[1].put("BT 1 " + " ".join(map(str, tokens)))
++                eng.slot_q[1].put(f"BDONE 1 {produced} {reason} 1.0")
++
++        eng._release_control = handoff
++        eng._send = send
++        return eng, eng._generate_batched([1, 2, 3], {"handle": 1, "gen": 1}, 3, cap, {},
++                                          threading.Event(), None, None, soft)
++
++    def test_slot_completion_counts_its_own_admission_after_control_handoff(self):
++        for mode, tokens in ((1, [66, 67]), (2, [65, 66, 67])):
++            with self.subTest(mode=mode):
++                eng, gen = self.slot_run(mode, tokens, 3, "length", cap=3)
++                self.assertEqual(list(gen), [65, 66, 67])
++                self.assertEqual(eng.slot_held[1], 5)
++
++    def test_unexpected_slot_end_is_not_a_token_limit(self):
++        for received, produced, reason in ((0, 128, "stop"), (1, 128, "length"), (22, 22, "cancel")):
++            with self.subTest(received=received, reason=reason):
++                eng, gen = self.slot_run(2, [65] * received, produced, reason)
++                with self.assertRaisesRegex(EngineError, f"slot 1.*{received}"):
++                    list(gen)
++                self.assertEqual(eng.slot_busy, [True, False])
++                self.assertNotIn("BSTOP 1", eng._sent)
++
++    def test_requested_soft_stop_keeps_the_last_window(self):
++        soft = threading.Event()
++        eng, gen = self.slot_run(1, [66, 67], 3, "cancel", soft=soft)
++        self.assertEqual(next(gen), 65)
++        soft.set()
++        self.assertEqual(list(gen), [66, 67])
++        self.assertEqual(eng._sent.count("BSTOP 1"), 1)
++        self.assertEqual(eng.slot_held[1], 5)
++
+     def test_batch_handoff_preserves_shortened_cap_across_solo_and_slot(self):
+         eng = _bare_process_engine(batch=2)
+         eng.info["slot_context"] = 8192
+-- 
+2.56.0.windows.4
+

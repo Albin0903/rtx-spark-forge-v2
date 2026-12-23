@@ -1,0 +1,1379 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:34:15 +0100
+Subject: [PATCH] spec: let lookup drafts copy from a cleaned copy of the files
+ agents' tools read
+
+Tools that number lines or wrap a file in JSON break the literal copies the suffix
+drafter makes. The server now sends a cleaned copy as copyref= token ids; the drafter
+indexes it ahead of the history and the model never reads it, so replies do not change.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ data/flags.toml                              |   3 +
+ docs/configuration/basalt_config.schema.json |   1 +
+ docs/configuration/index.md                  |   1 +
+ include/basalt/model/flag_table.inc          |   2 +-
+ include/basalt/spec/suffix_drafter.hpp       |  26 +-
+ serve/copy_source.py                         | 173 +++++++++++
+ serve/engine/process.py                      |  10 +-
+ serve/engine/process_solo.py                 |   3 +-
+ serve/handler_chat.py                        |  14 +
+ serve/server.py                              |   3 +-
+ serve/service_core.py                        |   6 +-
+ serve/service_prompt.py                      |  29 ++
+ serve/tests/test_config.py                   |   5 +-
+ serve/tests/test_copy_source.py              | 298 +++++++++++++++++++
+ src/program/serve/request.hpp                |   1 +
+ src/program/serve/request_parse.cpp          |  23 ++
+ src/program/serve/session_request.cpp        |   6 +-
+ src/spec/suffix_drafter.cpp                  | 141 ++++++---
+ tests/spec/suffix_drafter_test.cpp           | 161 ++++++++++
+ 19 files changed, 858 insertions(+), 48 deletions(-)
+ create mode 100644 serve/copy_source.py
+ create mode 100644 serve/tests/test_copy_source.py
+
+diff --git a/data/flags.toml b/data/flags.toml
+index 1d6d728c4..0fe7f8052 100644
+--- a/data/flags.toml
++++ b/data/flags.toml
+@@ -535,6 +535,9 @@ fit-max-tokens.doc = {type = "switch", default = "off", text = "Clamp `max_token
+ grammar.flag = {action = "on-off", default = true, scope = "entry"}
+ grammar.help = "hold every tool call and JSON response format to a grammar in the engine (on by default; a request with strict: true gets it either way); --no-grammar turns it off"
+ grammar.doc = {type = "switch (`--no-grammar`)", default = "on", text = "Hold tool calls and JSON formats (`json_object`, `json_schema`) to their schema inside the engine. Without it, other JSON formats are refused with 400."}
++copy-sources.flag = {action = "on-off", default = true, scope = "entry"}
++copy-sources.help = "send the engine a cleaned copy of the tool results that number their lines or wrap them in JSON, as token ids (copyref=) its prompt-lookup drafter copies from; the model never reads them (on by default; --no-copy-sources turns it off)"
++copy-sources.doc = {type = "switch (`--no-copy-sources`)", default = "on", text = "Send the engine a cleaned copy of the tool results a tool numbered or JSON-wrapped, as token ids (`copyref=`) the prompt-lookup drafter copies from; the model never reads them."}
+ more-samplers.flag = {choices = ["on", "off"]}
+ more-samplers.help = "on: a request may set tfs, typical, top_a, xtc, dynatemp and smoothing (they need top_k 1..64); off (the default) such a request gets a 400"
+ more-samplers.doc = {type = "`on`, `off`", default = "off", text = "`on`: a request may set `tfs`, `typical`, `top_a`, `xtc_*`, `dynatemp_*` and `smoothing_*` (they need `top_k` 1 to 64); off: such a request gets a 400. [sampling](sampling.md#the-optional-samplers-and-raw-grammars)"}
+diff --git a/docs/configuration/basalt_config.schema.json b/docs/configuration/basalt_config.schema.json
+index 5142f128e..b407acc4e 100644
+--- a/docs/configuration/basalt_config.schema.json
++++ b/docs/configuration/basalt_config.schema.json
+@@ -88,6 +88,7 @@
+     "gpu-share": {"anyOf": [{"type": ["string", "number"]}, {"type": "array", "items": {"type": "number"}}], "description": "Relative shares, one positive number per card in the order of `gpu`. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#shares)"},
+     "fit-max-tokens": {"type": "boolean", "description": "Clamp `max_tokens` to the remaining context instead of a 400."},
+     "grammar": {"type": "boolean", "description": "Hold tool calls and JSON formats (`json_object`, `json_schema`) to their schema inside the engine. Without it, other JSON formats are refused with 400."},
++    "copy-sources": {"type": "boolean", "description": "Send the engine a cleaned copy of the tool results a tool numbered or JSON-wrapped, as token ids (`copyref=`) the prompt-lookup drafter copies from; the model never reads them."},
+     "idle-unload": {"type": ["string", "number"], "description": "Unload after this long idle. Frees VRAM for other programs."},
+     "idle-sleep": {"type": ["string", "number"], "description": "Sleep after this long idle: VRAM freed, RAM kept, wake in seconds. Linux only. [running](../running.md#sleep---idle-sleep)"},
+     "temperature": {"type": ["string", "number"], "description": "Default for a request that leaves the field out. See [sampling](sampling.md)."},
+diff --git a/docs/configuration/index.md b/docs/configuration/index.md
+index 81ad34c8f..a8b23fdd4 100644
+--- a/docs/configuration/index.md
++++ b/docs/configuration/index.md
+@@ -91,6 +91,7 @@ Command line `--name`; the Where column says which config block takes it.
+ | `queue-timeout` | server | seconds | off | The longest a request waits for its model's turn; then it gets a 503 with `Retry-After`. [models](models.md#queue-limits) |
+ | `min-free-vram-mib` | entry or engine | integer | off | Load an unloaded model only when this much VRAM is free; else 503. |
+ | `grammar` | entry or engine | switch (`--no-grammar`) | on | Hold tool calls and JSON formats (`json_object`, `json_schema`) to their schema inside the engine. Without it, other JSON formats are refused with 400. |
++| `copy-sources` | entry or engine | switch (`--no-copy-sources`) | on | Send the engine a cleaned copy of the tool results a tool numbered or JSON-wrapped, as token ids (`copyref=`) the prompt-lookup drafter copies from; the model never reads them. |
+ | `script-filter` | entry or engine | `off`, `auto`, `ban-cjk`, `ban-latin` | off | Suppress cross-lingual script leakage (CJK, Hangul, Kana, Cyrillic, Thai, Arabic, Hebrew, Devanagari) in `--serve` without touching the unhit hot path (hits incur one masked redraw): `auto` applies a `-10` logit penalty on scripts absent from the system/last user turn with adaptive unlock; `ban-cjk` hard-bans (`-inf`) CJK/Hangul even on Chinese/Korean prompts; `ban-latin` keeps Latin inside code spans and fences. Overridable per request via `script_filter`. |
+ | `max-payload-mib` | server | MiB | `256` | Largest request body the server reads; a bigger one gets a 413. |
+ | `health-loading` | server | `200` or `503` | `200` | The answer of `GET /health` while a model loads (the start-up load, a swap, a wake): `200` answers 200 with `"loaded": false` and the load's percent; `503` answers 503 with the same fields plus `progress` (0..1) and `message`, for a proxy in front that takes any 200 as ready. |
+diff --git a/include/basalt/model/flag_table.inc b/include/basalt/model/flag_table.inc
+index ebd8a349b..40654a05c 100644
+--- a/include/basalt/model/flag_table.inc
++++ b/include/basalt/model/flag_table.inc
+@@ -1,5 +1,5 @@
+ // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
+-// table sha256 a890e618f2273efd789fb1275292ec110fe08737813abdee099f8b64ac8a89dd
++// table sha256 cfb2ba51d3c4829857b23df9d6a11f7b74fe841c8a28d5909fd80801a4e3fea4
+ // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
+ //
+ // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
+diff --git a/include/basalt/spec/suffix_drafter.hpp b/include/basalt/spec/suffix_drafter.hpp
+index ac61d0b3b..19a043d85 100644
+--- a/include/basalt/spec/suffix_drafter.hpp
++++ b/include/basalt/spec/suffix_drafter.hpp
+@@ -14,6 +14,13 @@
+ // the position its last proposal read from and reads on from it while the history keeps reproducing it: a cursor
+ // hit needs no search and cannot answer with another occurrence of the same suffix. The cursor is state like
+ // last_match, and every rebuild of the history clears it.
++//
++// A reference (set_reference) is a cleaned copy of a file the caller's tools numbered or wrapped, indexed BEFORE
++// the history behind one separator id: a source for lookup drafts only, never read as history. sync(),
++// sync_and_append(), is_prefix_of() and size() keep speaking about the real history only. No proposal contains the
++// separator and no match reaches across it, so a draft copied from the reference stops at the reference's end.
++// reset() keeps the reference; set_reference() with the same tokens keeps the index, a different or empty one
++// rebuilds it around the untouched real history, and one past a quarter of the capacity is refused.
+ #pragma once
+ 
+ #include <cstddef>
+@@ -51,7 +58,14 @@ public:
+     explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19,
+                            int fill_cap = LONG_ORDER);
+ 
++    /// Clears the real history; the reference (if any) stays indexed. Like sync() and size(), reset() speaks
++    /// about the tokens the caller passes only, so a divergent sync never drops a reference just set.
+     void reset();
++    /// Index `ids[0..n)` before the history as a copy source for lookup drafts (never history itself): the
++    /// reference sits in hist_ ahead of the real history, behind one separator id. The same reference again keeps
++    /// the index; a different or empty one rebuilds it around the untouched real history. A reference larger
++    /// than a quarter of the capacity is refused (cleared): it counts against the capacity the history needs.
++    void set_reference(const int32_t* ids, size_t n);
+     /// Synchronize the history to `tokens[0..n)`: extends incrementally if the current history is a prefix, else resets.
+     void sync(const int32_t* tokens, size_t n);
+     /// Sync then append the first pick. Returns true when a prepared index replaces a rebuild.
+@@ -72,7 +86,8 @@ public:
+ 
+     /// Length of the match behind the last proposal (0 if none).
+     int last_match() const { return last_match_; }
+-    size_t size() const { return hist_.size(); }
++    /// The real history's length; the reference is not part of it.
++    size_t size() const { return hist_.size() - base(); }
+ 
+ private:
+     struct Slot {
+@@ -88,9 +103,18 @@ private:
+     void grow();   // both tables twice as wide, the keys in again
+     bool is_prefix_of(const int32_t* tokens, size_t n) const;
+     void sync_prefix(const int32_t* tokens, size_t n, bool extend);
++    /// The first real-history index in hist_: the reference and its separator sit before it.
++    size_t base() const { return ref_n_ != 0 ? ref_n_ + 1 : 0; }
++    /// The lowest index a backwards match from `x` may read: 0 inside the reference, base() inside the real
++    /// history. The separator between them is never read, so no match crosses it.
++    size_t match_floor(size_t x) const { return ref_n_ != 0 && x > ref_n_ ? base() : 0; }
++    void index_at(size_t end);   // index the keys ending at hist_[end], already appended
++    static constexpr int32_t kSeparator = -1;
+ 
+     int min_match_, max_match_, fill_cap_;
++    size_t capacity_tokens_ = 0;   // the nominal capacity; a reference past a quarter of it is refused
+     std::vector<int32_t> hist_;
++    size_t ref_n_ = 0;             // reference tokens at hist_[0..ref_n_); hist_[ref_n_] is the separator if non-zero
+     static constexpr uint32_t kLongBit = 1u << 31;
+     std::vector<Slot> table_, long_;
+     std::vector<uint32_t> dirty_;   // the slots in use (long table flagged), so a reset clears only those
+diff --git a/serve/copy_source.py b/serve/copy_source.py
+new file mode 100644
+index 000000000..8e4d9e48b
+--- /dev/null
++++ b/serve/copy_source.py
+@@ -0,0 +1,173 @@
++"""Cleaned copies of the files an agent's tools read, for the engine's prompt-lookup drafter (copy references).
++
++Agents read files through tools that number the lines or wrap the result in JSON, so the text the model sees in the
++prompt is not the file's own text and the drafter cannot copy from it. `copy_sources` finds those tool results in a
++request's messages and returns their cleaned text: the line numbers stripped, the JSON escaping undone. The server
++tokenizes it and sends it as the request's `copyref=` key; the engine uses it only for lookup drafts, and the model
++never reads it. Pure functions, standard library only, linear in the input, and never raising on odd input.
++"""
++from __future__ import annotations
++
++import json
++
++REQUEST_KEY = "_copyref"        # the request dict key the copy's token ids travel in (the wire key is `copyref=`)
++MIN_RUN = 3                     # a numbered run shorter than this is not a file
++MIN_LINES = 3                   # a JSON-escaped text with fewer lines than this is not a file either
++
++
++def copy_sources(messages, max_chars: int) -> str:
++    """The cleaned copy sources of `messages`' tool results, newest first, at most `max_chars` characters.
++
++    Tool messages (role "tool", and user messages holding tool_result parts) are read newest first. A content that is
++    JSON (an object, a list or a string) gives its string values; any other content is taken as it stands. In each
++    text, a run of at least MIN_RUN adjacent lines numbered with consecutive integers (`12|code`, `12<TAB>code`,
++    cat -n's padded `    12<TAB>code`, `12: code`, `12→code`) gives the run's code with the number and separator
++    stripped and the code's own indentation kept. A text that came out of JSON and has at least MIN_LINES lines is a
++    source whole when it has no numbered run: it was escaped in the prompt, so the drafter cannot copy it from
++    there. Plain text without numbers gives nothing (the drafter already copies it). Identical blocks appear once,
++    and whole blocks are added until `max_chars` is reached. Odd input (non-dict messages, non-string content,
++    broken JSON) is skipped, never raised on.
++    """
++    if not isinstance(messages, list) or isinstance(max_chars, bool) or not isinstance(max_chars, int) \
++            or max_chars <= 0:
++        return ""
++    out: list[str] = []
++    seen: set[str] = set()
++    size = 0
++    stop = False
++    for message in reversed(messages):
++        if stop:
++            break
++        for text, escaped in _texts_of(message):
++            for block in _blocks_of(text, escaped):
++                if block in seen:
++                    continue
++                add = len(block) + (1 if out else 0)     # the "\n" the join puts before it
++                if size + add > max_chars:
++                    stop = True                          # whole blocks only: stop, never cut one
++                    break
++                seen.add(block)
++                out.append(block)
++                size += add
++            if stop:
++                break
++    return "\n".join(out)
++
++
++def _texts_of(message):
++    """The (text, was JSON-escaped) pairs of one message's tool results; nothing for any other message."""
++    if not isinstance(message, dict):
++        return
++    role = message.get("role")
++    content = message.get("content")
++    if role == "tool":
++        yield from _content_texts(content)
++    elif role == "user":
++        # a user message holding tool results: Anthropic's tool_result parts, in a list or alone
++        parts = content if isinstance(content, list) else [content]
++        for part in parts:
++            if isinstance(part, dict) and part.get("type") == "tool_result":
++                yield from _content_texts(part.get("content"))
++
++
++def _content_texts(content):
++    """The string values of one tool result's content, each with whether it was JSON-escaped in the prompt."""
++    if isinstance(content, str):
++        try:
++            parsed = json.loads(content)
++        except Exception:                    # not JSON (or too deep to parse): plain text, copied as it stands
++            yield content, False
++            return
++        if isinstance(parsed, str):          # the whole content was a JSON string
++            yield parsed, True
++        elif isinstance(parsed, (dict, list)):
++            for text in _strings_of(parsed):
++                yield text, True
++        else:                                # a JSON number, true or null: plain text that happens to parse
++            yield content, False
++        return
++    if isinstance(content, (dict, list)):
++        for text in _strings_of(content):
++            yield text, True
++
++
++def _strings_of(node) -> list[str]:
++    """Every string value in a parsed JSON object or list, outermost first (iterative: no depth limit)."""
++    out: list[str] = []
++    queue = [node]
++    i = 0
++    while i < len(queue):
++        item = queue[i]
++        i += 1
++        if isinstance(item, str):
++            out.append(item)
++        elif isinstance(item, dict):
++            queue.extend(item.values())
++        elif isinstance(item, list):
++            queue.extend(item)
++    return out
++
++
++def _blocks_of(text: str, escaped: bool) -> list[str]:
++    """The cleaned blocks of one text: its numbered runs with the numbers stripped, or the text whole when it came
++    out of JSON, has no run and enough lines."""
++    lines = text.split("\n")
++    if lines and lines[-1] == "":
++        lines.pop()                          # a trailing newline is not a line of its own
++    lines = [line[:-1] if line.endswith("\r") else line for line in lines]   # Windows line endings
++    blocks: list[str] = []
++    i = 0
++    while i < len(lines):
++        first = _numbered(lines[i])
++        if first is None:
++            i += 1
++            continue
++        run = [first[1]]
++        j = i + 1
++        while j < len(lines):
++            nxt = _numbered(lines[j])
++            if nxt is None or nxt[0] != first[0] + (j - i):
++                break
++            run.append(nxt[1])
++            j += 1
++        if len(run) >= MIN_RUN:
++            blocks.append("\n".join(run))
++        i = j                               # the line that broke the run may start the next one
++    if blocks:
++        return blocks
++    if escaped and len(lines) >= MIN_LINES:
++        return ["\n".join(lines)]
++    return []
++
++
++def _numbered(line: str):
++    """(the line's number, its code) when the line is numbered in one of the tool formats, else None.
++
++    The formats: `12|code`, `12<TAB>code`, cat -n's `    12<TAB>code`, `12: code` and `12→code`. Only the tab
++    format allows spaces before the number (cat -n pads); the others start at the line's first character, so
++    indented code that happens to hold digits and a separator is not mistaken for numbering. The separator is
++    stripped exactly: the digits, then `|`/`<TAB>`/`→`, or `:` with at most one space after it.
++    """
++    i, n = 0, len(line)
++    while i < n and line[i] == " ":
++        i += 1
++    padded = i > 0
++    start = i
++    while i < n and "0" <= line[i] <= "9":
++        i += 1
++    if i == start or i >= n or i - start > 9:   # a longer number is data, not a line
++        return None
++    number = int(line[start:i])
++    sep = line[i]
++    if sep == "\t":
++        return number, line[i + 1:]
++    if padded:
++        return None
++    if sep == "|" or sep == "\u2192":
++        return number, line[i + 1:]
++    if sep == ":":
++        j = i + 1
++        if j < n and line[j] == " ":
++            j += 1
++        return number, line[j:]
++    return None
+diff --git a/serve/engine/process.py b/serve/engine/process.py
+index baa922a67..bd29fddec 100644
+--- a/serve/engine/process.py
++++ b/serve/engine/process.py
+@@ -74,6 +74,7 @@ from pathlib import Path
+ from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY, engine_key as grammar_key, gprompt_key
+ from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, engine_key as bias_key
+ from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, engine_key as logprobs_key
++from serve.copy_source import REQUEST_KEY as COPYREF_KEY
+ from serve.engine import lifeline, suspend
+ from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines  # noqa: F401
+ from serve.engine.process_run import EngineRun, FATAL_PREFIXES  # noqa: F401
+@@ -733,10 +734,11 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
+                                      1000.0 * gen / d["decode_ms"] if d["decode_ms"] > 0 else 0.0), flush=True)
+ 
+     @staticmethod
+-    def sampling_keys(sampling: dict) -> str:
++    def sampling_keys(sampling: dict, copyref: bool = True) -> str:
+         """The GEN line's sampling keys, each value as sent (the handler refused what is out of range,
+         config.checked_sampling); a field left out is not sent.  A temperature of 0 is greedy, as an absent one;
+-        penalties that change nothing (repetition 1, frequency and presence 0) are not sent."""
++        penalties that change nothing (repetition 1, frequency and presence 0) are not sent. `copyref` off leaves
++        out the cleaned copy sources (GENT, where the engine tokenizes the prompt itself, does not take them)."""
+         keys = " clip=1" if sampling.get(CLIP_KEY) else ""
+         t = sampling.get("temperature")
+         if _number(t) and float(t) > 0.0:
+@@ -817,8 +819,10 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
+         rk = f" reply={int(reply)}" if _number(reply) and int(reply) > 0 else ""   # the ids past it are the reply so far
+         sf_mode = sampling.get("script_filter")
+         sfk = f" script_filter={sf_mode}" if sf_mode in ("off", "auto", "ban-cjk", "ban-latin") else ""
++        cr = sampling.get(COPYREF_KEY) if copyref else None
++        crk = " copyref=" + ",".join(str(int(t)) for t in cr) if isinstance(cr, list) and cr else ""
+         out = keys + ProcessEngine.projection_key(sampling) + bias_key(sampling.get(BIAS_KEY)) \
+-            + gram + gp + rk + sfk + logprobs_key(sampling.get(LOGPROBS_KEY))
++            + gram + gp + rk + sfk + crk + logprobs_key(sampling.get(LOGPROBS_KEY))
+         if "\r" in out or "\n" in out or "\0" in out:
+             raise ValueError("engine sampling keys must not contain line breaks or NUL bytes")
+         return out
+diff --git a/serve/engine/process_solo.py b/serve/engine/process_solo.py
+index 99bd64754..fec857a37 100644
+--- a/serve/engine/process_solo.py
++++ b/serve/engine/process_solo.py
+@@ -98,7 +98,8 @@ class EngineSolo:
+         if text is not None:
+             body = text.text
+             clip = " clip=1" if text.clip else ""
+-            payload = (f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{clip} "
++            # GENT lets the engine tokenize the prompt itself, so it takes no copyref ids (sampling_keys' copyref off)
++            payload = (f"GENT {int(max_new)}{self.sampling_keys(sampling or {}, copyref=False)}{clip} "
+                        f"{len(body.encode('utf-8'))}{text.header_words()}\n{body}")
+         else:
+             head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
+diff --git a/serve/handler_chat.py b/serve/handler_chat.py
+index 3772ce17c..681f4707e 100644
+--- a/serve/handler_chat.py
++++ b/serve/handler_chat.py
+@@ -14,6 +14,7 @@ from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
+ from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
+ from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
+ from serve.config import checked_sampling
++from serve.copy_source import REQUEST_KEY as COPYREF_KEY
+ from serve.frontend import anthropic_to_messages, forced_call
+ from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, openai_chunks, openai_collect
+ from serve.api.responses import ResponsesError
+@@ -27,6 +28,16 @@ from serve.handler_body import _checked_max_tokens, _clean_log_token
+ HOSTED_TOOLS_NOTED_MAX = 64                 # cap tracked unknown hosted-tool names per service
+ 
+ 
++def _set_copyref(req: dict, svc, messages) -> None:
++    """Put the request's cleaned copy sources in its sampling as token ids (the `copyref=` key), replacing any key
++    the client sent — the key is the server's. Absent when there is nothing to copy or `copy_sources` is off."""
++    ids = svc.copyref_ids(messages)
++    if ids:
++        req[COPYREF_KEY] = ids
++    else:
++        req.pop(COPYREF_KEY, None)
++
++
+ class ChatRoutes:
+     """The Handler methods behind /v1/chat/completions, /v1/responses and /v1/messages."""
+ 
+@@ -54,6 +65,7 @@ class ChatRoutes:
+         req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
+         ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
+                                              image_access=self._image_access())
++        _set_copyref(req, self.svc, messages)
+         _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
+         cancel = self._client_cancel()
+         chunks = primed(self.svc.monitor.capture(
+@@ -255,6 +267,7 @@ class ChatRoutes:
+         except ValueError as e:                          # too long for the context, or an image without vision
+             raise ResponsesError(str(e), "input", "context_length_exceeded" if "context" in str(e) else None) \
+                 from None
++        _set_copyref(req, self.svc, messages)
+         _debug_req("responses", req, messages, tools, max_new, thinking, len(ids))
+         include = req.get("include") if isinstance(req.get("include"), list) else []
+         asm = responses_api.Assembler(req, self.svc.model, len(ids), names,
+@@ -283,6 +296,7 @@ class ChatRoutes:
+         self.svc.load()
+         ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
+                                              image_access=self._image_access())
++        _set_copyref(req, self.svc, messages)
+         _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
+         cancel = self._client_cancel()
+         events = primed(self.svc.monitor.capture(
+diff --git a/serve/server.py b/serve/server.py
+index 1e1aa891e..0fdcccc1b 100644
+--- a/serve/server.py
++++ b/serve/server.py
+@@ -519,7 +519,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
+         print(tagged("model", f"{cfg.get('model_name', 'basalt')}: no chat template in pack; using bundled template"), flush=True)
+     svc = Service(engine, tok, Lazy(lambda: dialect.template(template)),
+                   model_name=cfg.get("model_name", "basalt"), vision=vision,
+-                  sampling_defaults=sampling_defaults, fit_max_tokens=a.fit_max_tokens, grammar=a.grammar,
++                  sampling_defaults=sampling_defaults, fit_max_tokens=a.fit_max_tokens, copy_sources=a.copy_sources,
++                  grammar=a.grammar,
+                   grammar_engine=bool(a.mock_engine or has_grammar), dialect=dialect,
+                   video_max_tokens=a.video_max_tokens or dialect.video_max_tokens or VIDEO_MAX_TOKENS,
+                   more_samplers=more_samplers, gbnf_grammar=gbnf_grammar)
+diff --git a/serve/service_core.py b/serve/service_core.py
+index 8fcc85d17..e1de69d8a 100644
+--- a/serve/service_core.py
++++ b/serve/service_core.py
+@@ -311,7 +311,8 @@ class ServiceCore:
+ 
+     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "basalt",
+                  vision: Vision | None = None, sampling_defaults: dict | None = None,
+-                 fit_max_tokens: bool = False, grammar: bool = GRAMMAR_DEFAULT, grammar_engine: bool = True,
++                 fit_max_tokens: bool = False, copy_sources: bool = True, grammar: bool = GRAMMAR_DEFAULT,
++                 grammar_engine: bool = True,
+                  dialect: Dialect | None = None, video_max_tokens: int = VIDEO_MAX_TOKENS,
+                  more_samplers: bool = False, gbnf_grammar: bool = False):
+         self.engine, self.model, self.vision = engine, model_name, vision
+@@ -320,6 +321,9 @@ class ServiceCore:
+         self._tok, self._template, self._literals, self._marks = tokenizer, template, None, None
+         self.dialect = dialect or dialect_for(None)      # how this model's prompts and replies are written
+         self.fit_max_tokens = fit_max_tokens          # clamp the output cap instead of a 400
++        self.copy_sources = copy_sources              # send the engine cleaned copies of tool results (copyref=)
++        self.copyref_cache: collections.OrderedDict[str, list[int]] = collections.OrderedDict()   # text -> ids
++        self.copyref_lock = threading.Lock()         # guards the cache (batch mode prepares requests concurrently)
+         self.video_max_tokens = video_max_tokens      # one video's merged tokens over all its groups
+         self.grammar = grammar                        # the `grammar` option: every tool or JSON request gets one
+         self.grammar_engine = grammar_engine          # the engine understands the request key
+diff --git a/serve/service_prompt.py b/serve/service_prompt.py
+index 2a25e9dd9..268da9c95 100644
+--- a/serve/service_prompt.py
++++ b/serve/service_prompt.py
+@@ -4,6 +4,7 @@ from __future__ import annotations
+ import time
+ from pathlib import Path
+ 
++from serve import copy_source
+ from serve.engine.errors import EngineStarting, ModelBusy
+ from serve.frontend import (EFFORT_TIERS, ToolsWithDeferred, effort_kwargs, images_of, mark_think_literals, media_of,
+                             unmark_think_literals)
+@@ -16,6 +17,10 @@ from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT
+ # what an earlier picture that cannot be read becomes in the prompt
+ OMITTED_IMAGE = "[image omitted: it could not be read]"
+ 
++COPY_SOURCE_MAX_CHARS = 1 << 17   # the most cleaned copy text a request sends (about 4 chars a token against the id cap)
++COPYREF_MAX_IDS = 32768           # the most copyref ids a GEN head carries
++COPYREF_CACHE_SIZE = 8            # the last few texts kept, so an agent's next turn does not tokenize again
++
+ 
+ def continued_reply(messages, thinking: bool) -> tuple[list, str]:
+     """(the messages to render, the begun reply): a conversation that ends with the assistant's own text, no calls in it,
+@@ -182,6 +187,30 @@ class ServicePrompt:
+             ids = ids + self.tok.encode(self.dialect.nothink_lead + force, parse_special=True)
+         return ids
+ 
++    def copyref_ids(self, messages) -> list[int]:
++        """The cleaned copy sources of the request's tool results as token ids, for the engine's prompt-lookup
++        drafter (the `copyref=` key, which the model never reads); [] when there is nothing to copy or the
++        `copy_sources` setting is off. The text is tokenized as plain text, so a file's own special-token spelling
++        stays text as it does inside message content, and capped at COPYREF_MAX_IDS ids. The last few texts are
++        cached: an agent's next turn resends the same tool results, and must not tokenize them again."""
++        if not self.copy_sources:
++            return []
++        text = copy_source.copy_sources(messages, COPY_SOURCE_MAX_CHARS)
++        if not text:
++            return []
++        with self.copyref_lock:
++            ids = self.copyref_cache.get(text)
++            if ids is not None:
++                self.copyref_cache.move_to_end(text)
++                return ids
++        ids = self.tok.encode(text, parse_special=False)[:COPYREF_MAX_IDS]
++        with self.copyref_lock:
++            self.copyref_cache[text] = ids
++            self.copyref_cache.move_to_end(text)
++            while len(self.copyref_cache) > COPYREF_CACHE_SIZE:
++                self.copyref_cache.popitem(last=False)
++        return ids
++
+     def _splice_videos(self, prompt: str, plain: list, cuts: list, videos: list[str]) -> tuple[str, list, list]:
+         """Each of the template's video markers replaced by its video's text, in order; the plain spans and cuts after
+         each move with it. A marker inside message text is plain text, not a video's (render_text marked it)."""
+diff --git a/serve/tests/test_config.py b/serve/tests/test_config.py
+index aef0b5718..227bb54a9 100644
+--- a/serve/tests/test_config.py
++++ b/serve/tests/test_config.py
+@@ -763,8 +763,9 @@ class EveryOption(unittest.TestCase):
+     def test_every_server_option_by_both_paths(self):
+         ap = build_parser()
+         for name, act in server_options(ap).items():
+-            # grammar and kv-pool are on by default: their no- forms differ (test_grammar, test_kv_pool_setting)
+-            if name in ("api-key", "api-key-file", "engine-bin", "grammar", "kv-pool"):
++            # grammar, kv-pool and copy-sources are on by default: their no- forms differ (test_grammar,
++            # test_kv_pool_setting, test_copy_source)
++            if name in ("api-key", "api-key-file", "engine-bin", "grammar", "kv-pool", "copy-sources"):
+                 continue
+             v = "localhost" if name == "host" else self.sample(act)
+             if isinstance(act, argparse._AppendAction):
+diff --git a/serve/tests/test_copy_source.py b/serve/tests/test_copy_source.py
+new file mode 100644
+index 000000000..8fa4b8758
+--- /dev/null
++++ b/serve/tests/test_copy_source.py
+@@ -0,0 +1,298 @@
++"""Copy references: the cleaned copies of tool results the server sends the engine as `copyref=` token ids.
++
++serve/copy_source.py's extraction (every numbered format, JSON-wrapped content, the cap, odd input), the service's
++tokenizing and cache, the `copyref=` key on the GEN/SGEN/BGEN/GENI heads (and not on GENT), and the chat routes
++putting it in the request.
++"""
++import http.client
++import json
++import queue
++import threading
++import types
++import unittest
++from pathlib import Path
++from unittest import mock
++
++from serve.copy_source import REQUEST_KEY as COPYREF_KEY, copy_sources
++from serve.engine.mock import MockEngine
++from serve.engine.process import ProcessEngine
++from serve.frontend import ChatTemplate
++from serve.handler import serve
++from serve.prompt import PromptText
++from serve.service import Service
++from serve.util.text import ByteTokenizer
++
++
++TEMPLATE = ChatTemplate.from_file(Path(__file__).resolve().parents[1] / "chat_template.jinja")
++
++
++def tool(content):
++    return [{"role": "tool", "content": content}]
++
++
++class CopySources(unittest.TestCase):
++    """copy_sources(): the cleaned text of a request's tool results."""
++
++    def test_every_numbered_format(self):
++        for numbered, code in (("1|a\n2|b\n3|c", "a\nb\nc"),
++                               ("1\ta\n2\tb\n3\tc", "a\nb\nc"),
++                               ("     1\ta\n     2\tb\n     3\tc", "a\nb\nc"),      # cat -n pads
++                               ("1: a\n2: b\n3: c", "a\nb\nc"),
++                               ("1: a\n2: b\n3: c".replace(": ", ":"), "a\nb\nc"),   # grep -n, no space
++                               ("1\u2192a\n2\u2192b\n3\u2192c", "a\nb\nc")):
++            self.assertEqual(copy_sources(tool(numbered), 10000), code, numbered)
++
++    def test_json_wrapped_numbered_content(self):
++        content = json.dumps({"content": "1|def f():\n2|    return 1\n3|    x = 2"})
++        self.assertEqual(copy_sources(tool(content), 10000), "def f():\n    return 1\n    x = 2")
++        # a JSON string content, and a nested value
++        self.assertEqual(copy_sources(tool(json.dumps("1|a\n2|b\n3|c")), 10000), "a\nb\nc")
++        self.assertEqual(copy_sources(tool(json.dumps({"result": {"output": "1|a\n2|b\n3|c"}})), 10000), "a\nb\nc")
++
++    def test_a_plain_file_gives_nothing(self):
++        self.assertEqual(copy_sources(tool("line one\nline two\nline three"), 10000), "")
++        self.assertEqual(copy_sources(tool("just one line"), 10000), "")
++
++    def test_json_escaped_text_without_numbers_is_a_source_with_3_lines(self):
++        self.assertEqual(copy_sources(tool(json.dumps("a\nb\nc")), 10000), "a\nb\nc")
++        self.assertEqual(copy_sources(tool(json.dumps({"output": "a\nb\nc"})), 10000), "a\nb\nc")
++        self.assertEqual(copy_sources(tool(json.dumps("a\nb")), 10000), "")             # fewer than 3 lines
++        self.assertEqual(copy_sources(tool(json.dumps({"output": "a\nb"})), 10000), "")
++
++    def test_code_that_itself_starts_with_digits_is_untouched(self):
++        self.assertEqual(copy_sources(tool("1|10\n2|20\n3|30"), 10000), "10\n20\n30")
++        self.assertEqual(copy_sources(tool("1|2|a\n2|3|b\n3|4|c"), 10000), "2|a\n3|b\n4|c")
++        # digits without a separator, and numbers that are not consecutive, are not numbering
++        self.assertEqual(copy_sources(tool("100\n200\n300"), 10000), "")
++        self.assertEqual(copy_sources(tool("1|a\n3|b\n5|c"), 10000), "")
++        self.assertEqual(copy_sources(tool("1|a\n2|b"), 10000), "")                     # a run needs 3 lines
++
++    def test_nested_indentation_is_kept(self):
++        content = "1|def f():\n2|    if x:\n3|        return 1\n4|    return 2"
++        self.assertEqual(copy_sources(tool(content), 10000), "def f():\n    if x:\n        return 1\n    return 2")
++        # indented code holding digits and a separator is not mistaken for numbering (only cat -n pads)
++        self.assertEqual(copy_sources(tool("    1|a\n    2|b\n    3|c"), 10000), "")
++
++    def test_runs_are_found_inside_other_text(self):
++        content = "header\n1|a\n2|b\n3|c\nfooter\n10|x\n11|y\n12|z"
++        self.assertEqual(copy_sources(tool(content), 10000), "a\nb\nc\nx\ny\nz")
++
++    def test_newest_first_and_identical_blocks_once(self):
++        messages = [{"role": "tool", "content": "1|old1\n2|old2\n3|old3"},
++                    {"role": "tool", "content": "1|new1\n2|new2\n3|new3"},
++                    {"role": "tool", "content": "1|new1\n2|new2\n3|new3"}]
++        self.assertEqual(copy_sources(messages, 10000), "new1\nnew2\nnew3\nold1\nold2\nold3")
++
++    def test_user_messages_holding_tool_results(self):
++        messages = [{"role": "user", "content": [{"type": "tool_result", "content": "1|a\n2|b\n3|c"}]}]
++        self.assertEqual(copy_sources(messages, 10000), "a\nb\nc")
++        messages = [{"role": "user", "content": {"type": "tool_result", "content": "1|a\n2|b\n3|c"}}]
++        self.assertEqual(copy_sources(messages, 10000), "a\nb\nc")
++        self.assertEqual(copy_sources([{"role": "user", "content": "1|a\n2|b\n3|c"}], 10000), "")   # plain user text
++        self.assertEqual(copy_sources([{"role": "assistant", "content": "1|a\n2|b\n3|c"}], 10000), "")
++
++    def test_the_cap_stops_at_whole_blocks(self):
++        messages = [{"role": "tool", "content": "1|aaaa\n2|bbbb\n3|cccc"},      # older
++                    {"role": "tool", "content": "1|dd\n2|ee\n3|ff"}]            # newer, read first
++        self.assertEqual(copy_sources(messages, 12), "dd\nee\nff")               # the older block no longer fits
++        self.assertEqual(copy_sources(messages, 8), "dd\nee\nff")                 # exactly fits
++        self.assertEqual(copy_sources(messages, 7), "")                           # not even the newest fits
++        self.assertEqual(copy_sources(messages, 0), "")
++        self.assertEqual(copy_sources(messages, -1), "")
++
++    def test_windows_line_endings(self):
++        self.assertEqual(copy_sources(tool("1|a\r\n2|b\r\n3|c\r\n"), 10000), "a\nb\nc")
++
++    def test_never_raises_on_odd_input(self):
++        odd = [None, 42, "x", [], {}, {"role": "tool"}, {"role": "tool", "content": None},
++               {"role": "tool", "content": 123}, {"role": "tool", "content": ["a", 1, None]},
++               {"role": "tool", "content": {"a": [1, {"b": "x\ny\nz"}]}},
++               {"role": "tool", "content": '{"broken": '},
++               {"role": "tool", "content": "[" * 500 + "]" * 500},
++               {"role": None, "content": "1|a\n2|b\n3|c"}, {"content": "1|a\n2|b\n3|c"}]
++        for messages in (None, 42, "x", {}, odd, [odd]):
++            result = copy_sources(messages, 10000)
++            self.assertIsInstance(result, str)
++        self.assertEqual(copy_sources(odd, 10000), "x\ny\nz")
++        self.assertEqual(copy_sources(tool("1|a\n2|b\n3|c"), None), "")
++        self.assertEqual(copy_sources(tool("1|a\n2|b\n3|c"), True), "")
++
++
++class CopyrefIds(unittest.TestCase):
++    """Service.copyref_ids(): the setting, the tokenizer, the id cap and the cache."""
++
++    def setUp(self):
++        self.tok = ByteTokenizer()
++        self.engine = MockEngine(self.tok, "ok", max_context=1 << 20)
++        self.svc = Service(self.engine, self.tok, TEMPLATE)
++        self.messages = tool("1|a\n2|b\n3|c")
++
++    def test_tokenizes_the_cleaned_text(self):
++        self.assertEqual(self.svc.copyref_ids(self.messages), list(b"a\nb\nc"))
++        self.assertEqual(self.svc.copyref_ids(tool("plain file\nwithout numbers")), [])
++
++    def test_the_setting_turns_it_off(self):
++        svc = Service(self.engine, self.tok, TEMPLATE, copy_sources=False)
++        self.assertEqual(svc.copyref_ids(self.messages), [])
++
++    def test_the_id_cap(self):
++        content = "\n".join(f"{i}|x" for i in range(1, 40000))
++        ids = self.svc.copyref_ids(tool(content))
++        self.assertEqual(len(ids), 32768)
++
++    def test_the_last_texts_are_cached(self):
++        calls = []
++        original = self.tok.encode
++
++        def counting(text, **kwargs):
++            calls.append(text)
++            return original(text, **kwargs)
++        self.tok.encode = counting
++        self.assertEqual(self.svc.copyref_ids(self.messages), list(b"a\nb\nc"))
++        self.assertEqual(self.svc.copyref_ids(self.messages), list(b"a\nb\nc"))   # an agent's next turn
++        self.assertEqual(len(calls), 1)
++        self.svc.copyref_ids(tool("1|d\n2|e\n3|f"))
++        self.assertEqual(len(calls), 2)
++
++
++class CopyrefKeys(unittest.TestCase):
++    """The `copyref=` key on the engine heads."""
++
++    def test_sampling_keys_carries_the_ids(self):
++        self.assertIn(" copyref=97,10,98", ProcessEngine.sampling_keys({COPYREF_KEY: [97, 10, 98]}))
++        self.assertNotIn("copyref", ProcessEngine.sampling_keys({COPYREF_KEY: []}))
++        self.assertNotIn("copyref", ProcessEngine.sampling_keys({}))
++        self.assertNotIn("copyref", ProcessEngine.sampling_keys({COPYREF_KEY: [97]}, copyref=False))
++        # with the other keys, as a head carries them
++        keys = ProcessEngine.sampling_keys({"temperature": 0.5, COPYREF_KEY: [1, 2]})
++        self.assertIn(" temperature=0.5", keys)
++        self.assertIn(" copyref=1,2", keys)
++
++    def _solo(self, lines, info=None):
++        eng = object.__new__(ProcessEngine)
++        eng._run = types.SimpleNamespace(proc=mock.Mock(), wlock=threading.Lock(), lines=queue.Queue(), ended=False)
++        for line in lines:
++            eng._run.lines.put(line)
++        eng.info = info or {}
++        eng.batch = 0
++        eng.silence_s = 30.0
++        eng.can_stop = True
++        eng.alive = lambda: True
++        eng._reset_read = lambda: None
++        eng.prompt_progress = lambda: {}
++        return eng
++
++    def _payload(self, eng):
++        return eng._run.proc.stdin.write.call_args[0][0]
++
++    def test_the_gen_head(self):
++        eng = self._solo(["DONE 0 2 1.0 1.0 stop"])
++        list(eng.generate([1, 2], 5, {COPYREF_KEY: [97, 10, 98]}, threading.Event()))
++        self.assertEqual(self._payload(eng), "GEN 5 copyref=97,10,98 1,2\n")
++
++    def test_the_geni_head(self):
++        eng = self._solo(["DONE 0 2 1.0 1.0 stop"])
++        list(eng.generate([1, 2], 5, {COPYREF_KEY: [97]}, threading.Event(), embeddings="rows.sve"))
++        self.assertEqual(self._payload(eng), "GENI 5 copyref=97 rows.sve 1,2\n")
++
++    def test_the_gent_head_takes_no_copyref(self):
++        eng = self._solo(["DONE 0 2 1.0 1.0 stop"], info={"text_prompt": 1})
++        text = PromptText(ByteTokenizer(), "hello world")
++        list(eng.generate(text, 5, {COPYREF_KEY: [97]}, threading.Event()))
++        payload = self._payload(eng)
++        self.assertTrue(payload.startswith("GENT 5 "), payload)
++        self.assertNotIn("copyref", payload)
++
++    def test_the_batch_gen_head(self):
++        eng = object.__new__(ProcessEngine)
++        eng.gen = 1
++        eng.info = {}
++        eng.batch = 4
++        eng.slot_cv = threading.Condition()
++        eng.ctl = threading.Lock()
++        eng.slot_busy = [False] * 4
++        eng.slot_epoch = [0] * 4
++        eng.waiting = 0
++        eng.last = {"finish": "stop"}
++        eng._yielded = None
++        eng.admission = mock.Mock()
++        eng.admission.arrive.return_value = 0
++        eng.alive = lambda: True
++        eng._reset_read = lambda: None
++        eng._reset_windows = lambda: None
++        eng._hold_prompt = lambda ids, embeddings: (7, 2)
++        eng._to_read = lambda size: 0
++
++        def take_control(*a, **k):                     # yields heartbeats and returns whether control was taken
++            eng.ctl.acquire()                          # taken control holds the ctl lock until it is released
++            yield from ()
++            return True
++        eng._take_control = take_control
++        eng._meet = lambda handle, born: ([0] * 4, set())
++        eng._control = lambda *a, **k: iter(())
++        eng.prompt_progress = lambda: {}
++        eng._note_first_reused = lambda first, last0: None
++        eng._carry_run = lambda carry, first, last0, final: None
++        eng.sent = []
++        eng._send = eng.sent.append
++        list(eng.generate_batched([1, 2], 5, {COPYREF_KEY: [97, 10, 98]}, threading.Event()))
++        head = next(line for line in eng.sent if line.startswith("GEN "))
++        self.assertEqual(head, "GEN 5 copyref=97,10,98 #7")
++
++    def test_an_empty_copy_gives_no_key(self):
++        eng = self._solo(["DONE 0 2 1.0 1.0 stop"])
++        list(eng.generate([1, 2], 5, {COPYREF_KEY: []}, threading.Event()))
++        self.assertEqual(self._payload(eng), "GEN 5 1,2\n")
++
++
++class CopyrefHttp(unittest.TestCase):
++    """The chat routes put the copy in the request the engine gets."""
++
++    def setUp(self):
++        self.tok = ByteTokenizer()
++        self.engine = MockEngine(self.tok, "ok", max_context=4096)
++        self.svc = Service(self.engine, self.tok, TEMPLATE)
++        self.httpd = serve(self.svc, port=0)
++        self.connection = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=10)
++
++    def tearDown(self):
++        self.connection.close()
++        self.httpd.shutdown()
++        self.httpd.server_close()
++
++    def ask(self, content, extra=None):
++        messages = [{"role": "user", "content": "read a.txt"},
++                    {"role": "assistant", "content": "", "tool_calls": [
++                        {"id": "call_a", "type": "function", "function": {
++                            "name": "read_file", "arguments": '{"path":"a.txt"}'}}]},
++                    {"role": "tool", "tool_call_id": "call_a", "content": content}]
++        body = {"model": self.svc.model, "messages": messages, "max_tokens": 16, "reasoning_effort": "none"}
++        body.update(extra or {})
++        self.connection.request("POST", "/v1/chat/completions", json.dumps(body),
++                                {"Content-Type": "application/json"})
++        response = self.connection.getresponse()
++        payload = response.read()
++        self.assertEqual(response.status, 200, payload)
++        return self.engine.requests[-1][1]
++
++    def test_a_numbered_tool_result_reaches_the_engine_as_ids(self):
++        sampling = self.ask("1|a\n2|b\n3|c")
++        self.assertEqual(sampling.get(COPYREF_KEY), list(b"a\nb\nc"))
++
++    def test_a_json_wrapped_tool_result_reaches_the_engine(self):
++        sampling = self.ask(json.dumps({"content": "1|x\n2|y\n3|z"}))
++        self.assertEqual(sampling.get(COPYREF_KEY), list(b"x\ny\nz"))
++
++    def test_a_plain_tool_result_sends_no_key(self):
++        sampling = self.ask("RESULT_FROM_A")
++        self.assertNotIn(COPYREF_KEY, sampling)
++
++    def test_a_client_sent_key_is_replaced(self):
++        sampling = self.ask("RESULT_FROM_A", extra={COPYREF_KEY: [1, 2, 3]})
++        self.assertNotIn(COPYREF_KEY, sampling)
++        sampling = self.ask("1|a\n2|b\n3|c", extra={COPYREF_KEY: [1, 2, 3]})
++        self.assertEqual(sampling.get(COPYREF_KEY), list(b"a\nb\nc"))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/program/serve/request.hpp b/src/program/serve/request.hpp
+index 349217044..4326b4a99 100644
+--- a/src/program/serve/request.hpp
++++ b/src/program/serve/request.hpp
+@@ -62,6 +62,7 @@ protected:
+     long long req_score{};
+     int req_score_top{};
+     int req_clip{};
++    std::vector<int32_t> req_copyref{};   ///< copyref=id,id,...: a cleaned file copy the lookup drafter copies from (never history)
+     int req_logprobs{};   // logprobs=K: a P line ahead of every sent pick, with the K likeliest tokens (-1: off)
+     std::vector<float> req_bias{};
+     std::string emb_path{};
+diff --git a/src/program/serve/request_parse.cpp b/src/program/serve/request_parse.cpp
+index 8d2d7b3b5..39a121419 100644
+--- a/src/program/serve/request_parse.cpp
++++ b/src/program/serve/request_parse.cpp
+@@ -71,6 +71,7 @@ Flow Request::parse() {
+     req_score_top = 20;
+     req_logprobs = -1;   // logprobs=K (0..20): each sent pick's log probability and the row's K likeliest tokens
+     req_clip = 0;   // clip=1: the cap follows the room left after tokenizing or respelling the prompt
++    req_copyref.clear();   // copyref=id,id,...: a cleaned file copy for the lookup drafter (absent: none)
+     auto req_script_filter = runtime_.o.script_filter;
+     if (endp != nullptr) {   // GENI takes the same keys (image requests were always greedy); its
+                              // embedding file path is the first token without an =
+@@ -130,6 +131,28 @@ Flow Request::parse() {
+             else if (key == "relax") req_relax = fv;
+             else if (key == "logprobs") req_logprobs = std::atoi(tok.c_str() + eq + 1);
+             else if (key == "clip") req_clip = std::atoi(tok.c_str() + eq + 1);
++            else if (key == "copyref") {
++                // copyref=id,id,...: a cleaned copy of a file the agent's tools numbered or JSON-wrapped, sent as
++                // token ids for the suffix drafter to copy lookups from (the model never reads it). Like the final
++                // id list it is one comma-separated token; unlike it, it carries '=', so it parses as a key.
++                req_copyref.clear();
++                const char* c = tok.c_str() + eq + 1;
++                while (*c != 0) {
++                    char* after = nullptr;
++                    const long long v = std::strtoll(c, &after, 10);
++                    if (after == c || v < 0 || v >= runtime_.n_vocab) {
++                        std::printf("ERR copyref: expected token ids 0..%lld, comma-separated\n", (long long) runtime_.n_vocab - 1);
++                        return Flow::next;
++                    }
++                    req_copyref.push_back((int32_t) v);
++                    c = after;
++                    if (*c == ',') ++c;
++                    else if (*c != 0) {
++                        std::printf("ERR copyref: expected token ids 0..%lld, comma-separated\n", (long long) runtime_.n_vocab - 1);
++                        return Flow::next;
++                    }
++                }
++            }
+             else if (key == "ppl") req_ppl = std::atoi(tok.c_str() + eq + 1);
+             else if (key == "ppl_t") req_ppl_t = std::atoi(tok.c_str() + eq + 1);
+             else if (key == "ppl_score") req_ppl_score = std::atoi(tok.c_str() + eq + 1);
+diff --git a/src/program/serve/session_request.cpp b/src/program/serve/session_request.cpp
+index 21b82eb12..a05e9d673 100644
+--- a/src/program/serve/session_request.cpp
++++ b/src/program/serve/session_request.cpp
+@@ -15,8 +15,11 @@ void SessionRequest::decode_state_begin() {
+     drafts_.assign((size_t) std::max<int64_t>(max_window(), n - fold_p0), 0);
+     conf_.assign((size_t) max_window(), 0.0f);
+     sbuf_.assign((size_t) max_lookup_window(), 0);
+-    if (rt_.sfx && (!in_slot || solo_req))
++    if (rt_.sfx && (!in_slot || solo_req)) {
++        // copyref=... is a lookup-draft source only; a request without the key clears the reference the last one set.
++        rt_.sfx->set_reference(req_copyref.data(), req_copyref.size());
+         rt_.sfx->sync(ids32.data(), ids32.size());
++    }
+ }
+ 
+ void SessionRequest::decode_stats_begin() {
+@@ -264,6 +267,7 @@ void SessionRequest::slot_init(BSlot& sl) {
+                                                                rt_.lookup_fill_cap());
+     sl.sbuf = std::move(sbuf_);
+     const auto* prepared = runtime_.admit_slot == 0 && rt_.o.batch == 1 && rt_.sfx ? &*rt_.sfx : nullptr;
++    sl.sfx->set_reference(req_copyref.data(), req_copyref.size());
+     sl.sfx->sync_and_append(runtime_.live.data(), runtime_.live.size(), x, prepared);
+ }
+ 
+diff --git a/src/spec/suffix_drafter.cpp b/src/spec/suffix_drafter.cpp
+index f6a9be956..2fffc3d7e 100644
+--- a/src/spec/suffix_drafter.cpp
++++ b/src/spec/suffix_drafter.cpp
+@@ -15,10 +15,22 @@ uint64_t mix(uint64_t x) {
+     x *= 0xc4ceb9fe1a85ec53ull;
+     return x ^ (x >> 33);
+ }
++
++/// The length of the match between the stretches ending at `p` and `cur`, read through `at`. Bounded by max_match
++/// and by the floors: no stretch reads below its floor, so no match crosses the separator between the reference
++/// and the real history.
++template <class At>
++int match_len(size_t p, size_t cur, size_t lo_p, size_t lo_cur, int max_match, At at) {
++    int len = 0;
++    while (len < max_match && (size_t) len <= p - lo_p && (size_t) len <= cur - lo_cur &&
++           at(p - (size_t) len) == at(cur - (size_t) len)) ++len;
++    return len;
++}
+ }  // namespace
+ 
+ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens, int fill_cap)
+-    : min_match_(std::max(3, min_match)), max_match_(std::max(min_match_, max_match)), fill_cap_(std::max(1, fill_cap)) {
++    : min_match_(std::max(3, min_match)), max_match_(std::max(min_match_, max_match)), fill_cap_(std::max(1, fill_cap)),
++      capacity_tokens_(capacity_tokens) {
+     while (max_cap_ < capacity_tokens * 2) max_cap_ <<= 1;   // load factor <= 0.5 at the nominal capacity
+     size_t cap = std::min(max_cap_, kFirstCap);
+     table_.assign(cap, Slot{});
+@@ -27,12 +39,44 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
+ }
+ 
+ void SuffixDrafter::reset() {
+-    hist_.clear();
++    // reset() speaks about the real history only, like sync() and size(): the reference is not part of the tokens
++    // the caller passes, so it stays indexed and a divergent sync does not drop a reference just set. The slots
++    // mix reference and history positions, so the tables are cleared and the reference is indexed again.
+     for (const uint32_t d : dirty_) (d & kLongBit ? long_ : table_)[d & ~kLongBit] = Slot{};   // only what was filled
+     dirty_.clear();
+     used_[0] = used_[1] = 0;
++    if (ref_n_ != 0) {
++        hist_.resize(base());
++        for (size_t end = 2; end < base(); ++end) index_at(end);
++    } else {
++        hist_.clear();
++    }
++    last_match_ = 0;
++    cursor_next_ = 0;
++}
++
++void SuffixDrafter::set_reference(const int32_t* ids, size_t n) {
++    // The reference counts against the capacity the history is indexed with: past a quarter of it the reference is
++    // refused (cleared), so an unusable one never leaves a stale reference answering this request.
++    if (n > capacity_tokens_ / 4) n = 0;
++    if (n == ref_n_ && (n == 0 || std::memcmp(hist_.data(), ids, n * sizeof(int32_t)) == 0))
++        return;   // the same reference again: the index already holds it
++    // A different (or cleared) reference moves every position, so the index is rebuilt around the real history,
++    // which set_reference() does not touch: hist_ = [reference, separator, real history].
++    const std::vector<int32_t> real(hist_.begin() + (std::ptrdiff_t) base(), hist_.end());
++    for (const uint32_t d : dirty_) (d & kLongBit ? long_ : table_)[d & ~kLongBit] = Slot{};
++    dirty_.clear();
++    used_[0] = used_[1] = 0;
++    hist_.clear();
++    ref_n_ = n;
+     last_match_ = 0;
+     cursor_next_ = 0;
++    if (n != 0) {
++        append(ids, n);
++        const int32_t sep = kSeparator;
++        append(&sep, 1);
++    }
++    if (!real.empty()) append(real.data(), real.size());
+ }
+ 
+ void SuffixDrafter::grow() {
+@@ -52,8 +96,8 @@ void SuffixDrafter::grow() {
+ }
+ 
+ bool SuffixDrafter::is_prefix_of(const int32_t* tokens, size_t n) const {
+-    const size_t h = hist_.size();
+-    return h <= n && (h == 0 || std::memcmp(hist_.data(), tokens, h * sizeof(int32_t)) == 0);
++    const size_t h = size();
++    return h <= n && (h == 0 || std::memcmp(hist_.data() + base(), tokens, h * sizeof(int32_t)) == 0);
+ }
+ 
+ void SuffixDrafter::sync_prefix(const int32_t* tokens, size_t n, bool extend) {
+@@ -61,7 +105,7 @@ void SuffixDrafter::sync_prefix(const int32_t* tokens, size_t n, bool extend) {
+     last_match_ = 0;
+     // A synchronized history is a fresh index: the cursor names a position in the history it was found in.
+     cursor_next_ = 0;
+-    const size_t h = hist_.size();
++    const size_t h = size();
+     if (n > h) append(tokens + h, n - h);
+ }
+ 
+@@ -72,11 +116,14 @@ void SuffixDrafter::sync(const int32_t* tokens, size_t n) {
+ bool SuffixDrafter::sync_and_append(const int32_t* tokens, size_t n, int32_t pick, const SuffixDrafter* prepared) {
+     const bool extend = is_prefix_of(tokens, n);
+     // Keep an ordinary extension cheap. Below capacity, equal histories retain the same positions regardless of table size.
+-    if ((!extend || hist_.empty()) && prepared != nullptr && n < max_cap_ / 2 &&
++    if ((!extend || size() == 0) && prepared != nullptr && n + ref_n_ < max_cap_ / 2 &&
+         min_match_ == prepared->min_match_ && max_match_ == prepared->max_match_ && max_cap_ == prepared->max_cap_ &&
+         fill_cap_ == prepared->fill_cap_ &&
+-        !prepared->hist_.empty() && prepared->hist_.size() - 1 == n && prepared->hist_.back() == pick &&
+-        (n == 0 || std::memcmp(prepared->hist_.data(), tokens, n * sizeof(int32_t)) == 0)) {
++        // The copy brings prepared's reference along, so it must be this drafter's own (this request's) reference.
++        ref_n_ == prepared->ref_n_ &&
++        (ref_n_ == 0 || std::memcmp(hist_.data(), prepared->hist_.data(), ref_n_ * sizeof(int32_t)) == 0) &&
++        prepared->size() == n + 1 && prepared->hist_.back() == pick &&
++        (n == 0 || std::memcmp(prepared->hist_.data() + prepared->base(), tokens, n * sizeof(int32_t)) == 0)) {
+         *this = *prepared;
+         last_match_ = 0;
+         // The copy brings prepared's cursor along, and this drafter's own names the history it is leaving: admission
+@@ -116,21 +163,25 @@ SuffixDrafter::Slot* SuffixDrafter::find_slot(std::vector<Slot>& table, uint64_t
+     return nullptr;                                         // table full: the history outgrew its capacity
+ }
+ 
++void SuffixDrafter::index_at(size_t end) {
++    if (end < 2) return;
++    if (std::max(used_[0], used_[1]) * 2 >= mask_ + 1) grow();   // up to max_cap_, the load factor stays <= 0.5
++    push(find_slot(table_, key_at(end), true), end);
++    if (end >= (size_t) LONG_ORDER - 1) push(find_slot(long_, long_key_at(end), true), end);
++}
++
+ void SuffixDrafter::append(const int32_t* tokens, size_t n) {
+     for (size_t i = 0; i < n; ++i) {
+         // The appended token is the source's next token while the generation follows it; one token off and the
+         // cursor no longer names a source, so it goes. Compared before push_back: at a lag of one the cursor sits
+-        // on the token just pushed, not on the source position it left.
++        // on the token just pushed, not on the source position it left. The cursor never crosses the separator:
++        // a source in the reference ends at the reference's last token.
+         if (cursor_next_ != 0) {
+-            if (cursor_next_ < hist_.size() && hist_[cursor_next_] == tokens[i]) ++cursor_next_;
++            if (cursor_next_ < hist_.size() && hist_[cursor_next_] == tokens[i] && cursor_next_ + 1 != ref_n_) ++cursor_next_;
+             else cursor_next_ = 0;
+         }
+         hist_.push_back(tokens[i]);
+-        const size_t end = hist_.size() - 1;
+-        if (end < 2) continue;
+-        if (std::max(used_[0], used_[1]) * 2 >= mask_ + 1) grow();   // up to max_cap_, the load factor stays <= 0.5
+-        push(find_slot(table_, key_at(end), true), end);
+-        if (end >= (size_t) LONG_ORDER - 1) push(find_slot(long_, long_key_at(end), true), end);
++        index_at(hist_.size() - 1);
+     }
+ }
+ 
+@@ -143,22 +194,25 @@ void SuffixDrafter::push(Slot* s, size_t end) {
+ 
+ int SuffixDrafter::propose(int max_k, int32_t* out) {
+     last_match_ = 0;
+-    const size_t n = hist_.size();
++    const size_t n = size();   // the real history only: the reference is not part of what the caller passed
+     if (n < 4 || max_k <= 0) return 0;
+-    const size_t cur = n - 1;
++    const size_t cur = hist_.size() - 1;
+     // Read on from the position the last proposal used while the history still reproduces it: no search, and no
+     // chance of answering with another occurrence of the same suffix. The source has to still clear min_match_,
+     // the same bar the search has: below it the cursor is dropped and the search below decides. propose() does not
+     // move the cursor here - serve calls it twice in a round (a launch-skip check, then the draft itself) with no
+     // append() between, and a cursor that moved would hand the second call a proposal shifted by the first one's length.
+     if (cursor_next_ != 0 && cursor_next_ <= cur) {
+-        int len = 0;
+-        while (len < max_match_ && cursor_next_ > (size_t) len &&
+-               hist_[cursor_next_ - 1 - (size_t) len] == hist_[cur - (size_t) len]) ++len;
++        const size_t x = cursor_next_ - 1;   // the stretch the cursor reads on from ends here
++        const int len = match_len(x, cur, match_floor(x), match_floor(cur), max_match_,
++                                  [this](size_t i) { return hist_[i]; });
+         if (len >= min_match_) {
+             last_match_ = len;
+             int k = 0;
+-            for (size_t q = cursor_next_; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
++            for (size_t q = cursor_next_; q <= cur && k < max_k; ++q) {
++                if (q == ref_n_) break;   // the separator is never proposed: a source in the reference ends here
++                out[k++] = hist_[q];
++            }
+             return k;
+         }
+         cursor_next_ = 0;
+@@ -174,8 +228,10 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
+         for (int w = 0; w < s->n; ++w) {
+             const size_t p = s->pos[w];
+             if (p >= cur) continue;                         // the current suffix itself
+-            int len = 0;
+-            while (len < max_match_ && len <= (int) p && hist_[p - len] == hist_[cur - len]) ++len;
++            // The separator and the token before it have no continuation to copy.
++            if (ref_n_ != 0 && p + 1 >= ref_n_ && p <= ref_n_) continue;
++            const int len = match_len(p, cur, match_floor(p), match_floor(cur), max_match_,
++                                      [this](size_t i) { return hist_[i]; });
+             if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
+         }
+     }
+@@ -189,7 +245,11 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
+     cursor_next_ = best_end + 1;
+     int k = 0;
+     // The continuation may run into the current suffix (periodic text); reading history up to `cur` is valid.
+-    for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
++    // It never runs past the separator: a source in the reference ends at the reference's last token.
++    for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) {
++        if (q == ref_n_) break;
++        out[k++] = hist_[q];
++    }
+     return k;
+ }
+ 
+@@ -204,9 +264,10 @@ const SuffixDrafter::Slot* SuffixDrafter::find_slot_ro(const std::vector<Slot>&
+ 
+ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k, int32_t* out, int* match_out) const {
+     if (match_out) *match_out = 0;
+-    const size_t base_n = hist_.size(), tot = base_n + extra_n;
++    const size_t base_n = hist_.size();      // the hist_/extra boundary; the positions below stay absolute
++    const size_t tot = size() + extra_n;     // the real history plus the hypothetical tokens
+     if (tot < 4 || max_k <= 0) return 0;
+-    const size_t cur = tot - 1;
++    const size_t cur = base_n + extra_n - 1;
+     const auto at = [&](size_t idx) -> int32_t {
+         return idx < base_n ? hist_[idx] : extra[idx - base_n];
+     };
+@@ -219,17 +280,20 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
+         size_t pos = cursor_next_;
+         bool live = true;
+         for (size_t i = 0; i < extra_n; ++i) {
+-            if (pos < base_n + i && at(pos) == extra[i]) ++pos;
++            // The cursor never crosses the separator: a source in the reference ends at the reference's last token.
++            if (pos < base_n + i && at(pos) == extra[i] && pos + 1 != ref_n_) ++pos;
+             else { live = false; break; }
+         }
+         if (live && pos <= cur) {
+-            int len = 0;
+-            while (len < max_match_ && pos > (size_t) len &&
+-                   at(pos - 1 - (size_t) len) == at(cur - (size_t) len)) ++len;
++            const size_t x = pos - 1;
++            const int len = match_len(x, cur, match_floor(x), match_floor(cur), max_match_, at);
+             if (len >= min_match_) {
+                 if (match_out) *match_out = len;
+                 int k = 0;
+-                for (size_t q = pos; q <= cur && k < max_k; ++q) out[k++] = at(q);
++                for (size_t q = pos; q <= cur && k < max_k; ++q) {
++                    if (q == ref_n_) break;   // the separator is never proposed
++                    out[k++] = at(q);
++                }
+                 return k;
+             }
+         }
+@@ -249,8 +313,7 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
+     size_t best_end = 0;
+     int best_len = 0;
+     for (size_t p = cur > 0 ? cur - 1 : 0; p >= base_n && p < cur; --p) {
+-        int len = 0;
+-        while (len < max_match_ && len <= (int) p && at(p - (size_t) len) == at(cur - (size_t) len)) ++len;
++        const int len = match_len(p, cur, match_floor(p), match_floor(cur), max_match_, at);
+         if (len > best_len) { best_len = len; best_end = p; }
+         if (p == 0) break;
+     }
+@@ -259,15 +322,18 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
+         for (int w = 0; w < s->n; ++w) {
+             const size_t p = s->pos[w];
+             if (p >= cur) continue;
+-            int len = 0;
+-            while (len < max_match_ && len <= (int) p && at(p - (size_t) len) == at(cur - (size_t) len)) ++len;
++            if (ref_n_ != 0 && p + 1 >= ref_n_ && p <= ref_n_) continue;   // no continuation to copy
++            const int len = match_len(p, cur, match_floor(p), match_floor(cur), max_match_, at);
+             if (len > best_len) { best_len = len; best_end = p; }
+         }
+     }
+     if (best_len < min_match_) return 0;
+     if (match_out) *match_out = best_len;
+     int k = 0;
+-    for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = at(q);
++    for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) {
++        if (q == ref_n_) break;   // the separator is never proposed; a source in the reference ends here
++        out[k++] = at(q);
++    }
+     return k;
+ }
+ 
+@@ -279,7 +345,8 @@ int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
+                                   const std::function<int32_t(std::string_view)>& piece) const {
+     constexpr int max_stride = 256;   // bound the search independently of context length
+     constexpr int max_cycle = 4;
+-    const int n = (int) std::min({generated, hist_.size(), (size_t) max_stride * 2 * max_cycle});
++    // The series reads committed output only, never the reference in front of the history.
++    const int n = (int) std::min({generated, size(), (size_t) max_stride * 2 * max_cycle});
+     if (n < 3 * LONG_ORDER || cap < LONG_ORDER) return 0;
+     const int32_t* end = hist_.data() + hist_.size();
+     if (bytes(end[-1]).empty()) return 0;
+diff --git a/tests/spec/suffix_drafter_test.cpp b/tests/spec/suffix_drafter_test.cpp
+index 95ffa89b8..44ee78852 100644
+--- a/tests/spec/suffix_drafter_test.cpp
++++ b/tests/spec/suffix_drafter_test.cpp
+@@ -518,6 +518,167 @@ void unit_tests() {
+         check(d.propose(4, out) == 4 && out[0] == 13 && out[1] == 14 && d.last_match() == 3,
+               "ctor clamps max_match_ to clamped min_match_");
+     }
++    {   // the reference is a copy source: a short history quoting it is answered from it
++        SuffixDrafter d;
++        std::vector<int32_t> file;
++        for (int i = 0; i < 32; ++i) file.push_back(100 + i);
++        d.set_reference(file.data(), file.size());
++        const int32_t quote[] = {100, 101, 102, 103};   // the file's head, as the model has written it
++        d.append(quote, 4);
++        check(d.size() == 4, "the reference is not part of the history size");
++        int32_t out[8] = {};
++        const int n = d.propose(8, out);
++        check(n == 8 && out[0] == 104 && out[7] == 111, "a quote of the reference is continued from the reference");
++        check(d.last_match() == 4, "the match is the quoted suffix");
++    }
++    {   // a proposal never contains the separator: a match at the reference's end has no continuation
++        SuffixDrafter d;
++        const int32_t file[] = {1, 2, 3, 4, 5};
++        d.set_reference(file, 5);
++        const int32_t quote[] = {9, 3, 4, 5};   // ends on the reference's last tokens
++        d.append(quote, 4);
++        int32_t out[8] = {};
++        check(d.propose(8, out) == 0, "a match at the reference's last token proposes nothing");
++    }
++    {   // the continuation stops at the separator instead of running on into the history
++        SuffixDrafter d;
++        const int32_t file[] = {1, 2, 3, 4, 5, 6};
++        d.set_reference(file, 6);
++        const int32_t quote[] = {8, 3, 4, 5};
++        d.append(quote, 4);
++        int32_t out[16] = {};
++        const int n = d.propose(16, out);
++        check(n == 1 && out[0] == 6, "the proposal stops at the separator, one token short of the reference's end");
++    }
++    {   // no proposal ever contains a negative id, round after round of a quote that runs to the reference's end
++        SuffixDrafter d;
++        std::vector<int32_t> file;
++        for (int i = 0; i < 40; ++i) file.push_back(200 + i);
++        d.set_reference(file.data(), file.size());
++        for (int i = 0; i < 10; ++i) d.append(200 + i);   // quoting the file's head
++        int32_t out[64] = {};
++        bool nonneg = true;
++        for (int round = 0; round < 6; ++round) {
++            const int n = d.propose(64, out);
++            for (int i = 0; i < n; ++i) nonneg &= out[i] >= 0;
++            if (n == 0) break;
++            d.append(out, (size_t) n);
++        }
++        check(nonneg, "no proposal ever contains the separator or another negative id");
++    }
++    {   // no match reaches across the separator: reference tail + history head repeating the history tail
++        // would be a source in a naive concatenation; behind the separator it is not
++        SuffixDrafter d;
++        const int32_t file[] = {1, 2};
++        d.set_reference(file, 2);
++        const int32_t quote[] = {1, 2, 1, 2};
++        d.append(quote, 4);
++        int32_t out[8] = {};
++        check(d.propose(8, out) == 0, "a match never crosses the separator between the reference and the history");
++    }
++    {   // changing the reference rebuilds around the untouched history; clearing it drops the copy source;
++        // the same reference again keeps the index; reset() keeps the reference
++        SuffixDrafter d;
++        std::vector<int32_t> a, b;
++        for (int i = 0; i < 16; ++i) a.push_back(300 + i);
++        for (int i = 0; i < 16; ++i) b.push_back(400 + i);
++        const int32_t quote[] = {300, 301, 302, 303};
++        d.set_reference(a.data(), a.size());
++        d.append(quote, 4);
++        int32_t out[8] = {};
++        check(d.propose(8, out) == 8 && out[0] == 304, "the first reference answers");
++        d.set_reference(a.data(), a.size());   // the same again: index and history are kept
++        check(d.size() == 4 && d.propose(8, out) == 8 && out[0] == 304, "the same reference again keeps everything");
++        d.set_reference(b.data(), b.size());   // a different one: the history stays, the source changes
++        check(d.size() == 4, "set_reference does not touch the real history");
++        check(d.propose(8, out) == 0, "the old reference is gone");
++        const int32_t quote_b[] = {400, 401, 402, 403};
++        d.reset();   // reset keeps the reference
++        d.append(quote_b, 4);
++        check(d.propose(8, out) == 8 && out[0] == 404, "the new reference answers after a reset");
++        d.set_reference(nullptr, 0);   // cleared
++        check(d.propose(8, out) == 0, "a cleared reference copies nothing");
++        check(d.size() == 4, "clearing keeps the real history");
++    }
++    {   // with no reference set, or one set and cleared, every answer is exactly as before
++        SuffixDrafter plain, used;
++        std::vector<int32_t> file;
++        for (int i = 0; i < 16; ++i) file.push_back(900 + i);
++        used.set_reference(file.data(), file.size());
++        used.set_reference(nullptr, 0);   // set and cleared again
++        const std::vector<int32_t> doc = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
++        plain.append(doc.data(), doc.size());
++        used.append(doc.data(), doc.size());
++        const int32_t again[] = {10, 11, 12};
++        plain.append(again, 3);
++        used.append(again, 3);
++        int32_t pa[8] = {}, pb[8] = {};
++        const int na = plain.propose(5, pa), nb = used.propose(5, pb);
++        check(na == nb && na == 5 && pa[0] == 13 && std::memcmp(pa, pb, (size_t) na * sizeof(int32_t)) == 0 &&
++              plain.last_match() == used.last_match() && plain.size() == used.size(),
++              "a reference that was set and cleared leaves no trace");
++        int32_t qa[8] = {}, qb[8] = {};
++        const int32_t extra[] = {13, 14};
++        const int ka = plain.propose_after(extra, 2, 6, qa), kb = used.propose_after(extra, 2, 6, qb);
++        check(ka == kb && ka > 0 && std::memcmp(qa, qb, (size_t) ka * sizeof(int32_t)) == 0,
++              "propose_after is unchanged too");
++    }
++    {   // propose_after over an accept equals propose after the append, with the reference in play
++        SuffixDrafter d;
++        std::vector<int32_t> file;
++        for (int i = 0; i < 32; ++i) file.push_back(500 + i);
++        d.set_reference(file.data(), file.size());
++        for (int i = 0; i < 8; ++i) d.append(500 + i);   // quoting the file's head
++        int32_t out[8] = {};
++        const int n1 = d.propose(8, out);   // locks the cursor on the reference
++        check(n1 == 8 && out[0] == 508, "the quote is answered from the reference");
++        const int32_t accept[] = {508, 509, 510};
++        int32_t sim[8] = {}, real[8] = {};
++        int sim_match = 0;
++        const int ns = d.propose_after(accept, 3, 8, sim, &sim_match);
++        d.append(accept, 3);
++        const int nr = d.propose(8, real);
++        check(ns == nr && ns == 8 && sim_match == d.last_match() &&
++              std::memcmp(sim, real, (size_t) nr * sizeof(int32_t)) == 0,
++              "propose_after over an accept is the next propose, reference included");
++        bool nonneg = true;
++        for (int i = 0; i < ns; ++i) nonneg &= sim[i] >= 0;
++        check(nonneg, "no negative id in the simulation");
++    }
++    {   // sync() speaks about the real history only, with the reference in place
++        SuffixDrafter d;
++        std::vector<int32_t> file;
++        for (int i = 0; i < 16; ++i) file.push_back(700 + i);
++        d.set_reference(file.data(), file.size());
++        const int32_t turn[] = {700, 701, 702, 703};
++        d.sync(turn, 4);
++        check(d.size() == 4, "sync sizes the real history only");
++        int32_t out[4] = {};
++        check(d.propose(4, out) == 4 && out[0] == 704, "a sync'd history copies from the reference");
++        d.sync(turn, 4);   // the same again: a no-op that keeps the reference
++        check(d.size() == 4 && d.propose(4, out) == 4 && out[0] == 704, "a repeated sync keeps the reference");
++    }
++    {   // the prepared copy path requires the same reference on both sides
++        std::vector<int32_t> file;
++        for (int i = 0; i < 16; ++i) file.push_back(800 + i);
++        const std::vector<int32_t> prompt = {800, 801, 802, 803, 804, 805, 800, 801, 802, 803};
++        const int32_t pick = 804;
++        SuffixDrafter prepared(3, 64, 4096), slot(3, 64, 4096), other(3, 64, 4096);
++        prepared.set_reference(file.data(), file.size());
++        prepared.sync(prompt.data(), prompt.size());
++        prepared.append(pick);
++        slot.set_reference(file.data(), file.size());
++        check(slot.sync_and_append(prompt.data(), prompt.size(), pick, &prepared),
++              "equal references allow the prepared copy");
++        other.set_reference(nullptr, 0);
++        check(!other.sync_and_append(prompt.data(), prompt.size(), pick, &prepared),
++              "a different reference refuses the prepared copy");
++        int32_t a[8] = {}, b[8] = {};
++        const int na = slot.propose(8, a), nb = other.propose(8, b);
++        check(na == nb && na > 0 && std::memcmp(a, b, (size_t) na * sizeof(int32_t)) == 0 &&
++              slot.last_match() == other.last_match(),
++              "both arms answer the same, reference or not");
++    }
+     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
+ }
+ }  // namespace
+-- 
+2.56.0.windows.4
+

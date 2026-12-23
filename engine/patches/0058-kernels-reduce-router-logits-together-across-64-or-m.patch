@@ -1,0 +1,336 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: James Zhao <133947209+Noir-Lime@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 14:08:25 -0800
+Subject: [PATCH] kernels: reduce router logits together across 64 or more rows
+ (#3078)
+
+(cherry picked from commit ea67b72bb54008d4c6972ef597c5a474561cf9ea)
+---
+ cmake/tests_prefill_cpu.cmake          |   6 +
+ src/kernels/cuda/router.cu             |  91 ++++++++++-----
+ tests/kernels/router_logits_parity.cpp | 150 +++++++++++++++++++++++++
+ 3 files changed, 220 insertions(+), 27 deletions(-)
+ create mode 100644 tests/kernels/router_logits_parity.cpp
+
+diff --git a/cmake/tests_prefill_cpu.cmake b/cmake/tests_prefill_cpu.cmake
+index a79c62051..547eb79bc 100644
+--- a/cmake/tests_prefill_cpu.cmake
++++ b/cmake/tests_prefill_cpu.cmake
+@@ -163,6 +163,12 @@ if(BUILD_TESTING)
+     target_include_directories(native_expert_bench PRIVATE ${_gpu_include_directories})
+     target_link_libraries(native_expert_bench PRIVATE kernels kernels_cpu artifact ${_gpu_runtime_target})
+   endif()
++  # the router's logits for a prompt chunk against the same call a few tokens at a time, bitwise (GPU, synthetic; --bench T)
++  add_executable(router_logits_parity tests/kernels/router_logits_parity.cpp)
++  target_include_directories(router_logits_parity PRIVATE ${_gpu_include_directories})
++  target_link_libraries(router_logits_parity PRIVATE kernels warnings ${_gpu_runtime_target})
++  basalt_gpu_test(NAME router_logits_parity COMMAND router_logits_parity)
++  set_tests_properties(router_logits_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+   # IQ1_S and the limited-SwiGLU expert pairs at the DeepSeek geometry, GPU and CPU tiers against a double reference
+   add_executable(iq1s_parity tests/kernels/iq1s_parity.cpp)
+   target_include_directories(iq1s_parity PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+diff --git a/src/kernels/cuda/router.cu b/src/kernels/cuda/router.cu
+index 1b1abe163..eaa71b617 100644
+--- a/src/kernels/cuda/router.cu
++++ b/src/kernels/cuda/router.cu
+@@ -173,16 +173,39 @@ router_logits_3072_kernel(const float* __restrict__ x, const uint16_t* __restric
+     router_logits_row<uint16_t, 3>(gate + (size_t) row * 3072, x, 3072, NT, logits, 512, row, red);
+ }
+ 
++// The sums of 32 values across a warp's lanes, one value left a lane: lane l ends with the sum over the lanes of a[l].
++// Each stage pairs the lanes xor 16, 8, 4, 2, 1 like warp_sum does and adds the same two numbers, so the bits are warp_sum's,
++// but a lane trades half of its values for the partner's other half instead of shuffling all of them: 31 shuffles for the 32
++// values where warp_sum takes 160.
++__device__ __forceinline__ void warp_sums32(float (&a)[32], int lane) {
++#define BASALT_SUMS_STAGE(N, MASK)                                        \
++    {                                                                      \
++        const bool hi = (lane & (MASK)) != 0;                              \
++        _Pragma("unroll") for (int i = 0; i < (N); ++i) {                  \
++            const float send = hi ? a[i] : a[i + (N)];                     \
++            const float keep = hi ? a[i + (N)] : a[i];                     \
++            a[i] = keep + __shfl_xor_sync(0xffffffffu, send, (MASK));      \
++        }                                                                  \
++    }
++    BASALT_SUMS_STAGE(16, 16)
++    BASALT_SUMS_STAGE(8, 8)
++    BASALT_SUMS_STAGE(4, 4)
++    BASALT_SUMS_STAGE(2, 2)
++    BASALT_SUMS_STAGE(1, 1)
++#undef BASALT_SUMS_STAGE
++}
++
+ // The same logits, MT token vectors held in registers per thread while sweeping e_per_block gate rows from L2:
+ // x is read once (or a few times for smaller T) instead of once per small expert group. Each (row, token) sum runs in
+ // router_logits_row's exact order (thread columns, then the warp tree, then the warps in order), so the bits match.
++// A thread keeps 32 / MT experts' partial sums for its MT tokens (32 values), and the warp trees of all 32 run together.
+ template <typename W, int NV, int MT>
+ __device__ void router_logits_xreg_stage(const float* __restrict__ x, const W* __restrict__ gate, int n_embd,
+                                          int n_expert, int n_tokens, int e_per_block, int bx, int by,
+-                                         float* __restrict__ logits, float (*red)[kLogitThreads / 32][32]) {
++                                         float* __restrict__ logits, float (*red)[kLogitThreads / 32][MT][32]) {
+     constexpr int kWarps = kLogitThreads / 32;
+-    constexpr int kBatchE = 32;
+-    static_assert(MT <= kWarps && kBatchE <= 32, "router_logits_xreg_stage epilogue assumes MT <= kWarps and kBatchE <= 32");
++    constexpr int kEB = 32 / MT;   // experts a thread runs at once
++    static_assert(32 % MT == 0, "router_logits_xreg_stage: MT tokens and 32 / MT experts fill a warp's 32 values");
+ 
+     const int e0 = bx * e_per_block;
+     const int e1 = min(e0 + e_per_block, n_expert);
+@@ -203,38 +226,45 @@ __device__ void router_logits_xreg_stage(const float* __restrict__ x, const W* _
+         }
+     }
+ 
+-    for (int eb = e0; eb < e1; eb += kBatchE) {
+-        const int ne = min(kBatchE, e1 - eb);
+-        for (int g = 0; g < ne; ++g) {
+-            const W* ge = gate + (size_t) (eb + g) * n_embd;
+-            float acc[MT];
++    int par = 0;
++    for (int eb = e0; eb < e1; eb += 32, par ^= 1) {
++#pragma unroll 1
++        for (int sb = 0; sb < MT; ++sb) {
++            float acc[32];
+ #pragma unroll
+-            for (int t = 0; t < MT; ++t) acc[t] = 0.f;
++            for (int g = 0; g < kEB; ++g) {
++                const W* ge = gate + (size_t) min(eb + sb * kEB + g, e1 - 1) * n_embd;
+ #pragma unroll
+-            for (int c = 0; c < NV; ++c) {
+-                const float4 wc = load_w4(ge, threadIdx.x + c * kLogitThreads);
++                for (int t = 0; t < MT; ++t) acc[g * MT + t] = 0.f;
+ #pragma unroll
+-                for (int t = 0; t < MT; ++t) {
+-                    acc[t] = fmaf(wc.x, xv[t][c].x, acc[t]);
+-                    acc[t] = fmaf(wc.y, xv[t][c].y, acc[t]);
+-                    acc[t] = fmaf(wc.z, xv[t][c].z, acc[t]);
+-                    acc[t] = fmaf(wc.w, xv[t][c].w, acc[t]);
+-                }
+-            }
++                for (int c = 0; c < NV; ++c) {
++                    const float4 wc = load_w4(ge, threadIdx.x + c * kLogitThreads);
+ #pragma unroll
+-            for (int t = 0; t < MT; ++t) {
+-                const float sum = warp_sum(acc[t]);
+-                if (lane == 0) red[t][warp][g] = sum;
++                    for (int t = 0; t < MT; ++t) {
++                        float v = acc[g * MT + t];
++                        v = fmaf(wc.x, xv[t][c].x, v);
++                        v = fmaf(wc.y, xv[t][c].y, v);
++                        v = fmaf(wc.z, xv[t][c].z, v);
++                        v = fmaf(wc.w, xv[t][c].w, v);
++                        acc[g * MT + t] = v;
++                    }
++                }
+             }
++            warp_sums32(acc, lane);
++            red[par][warp][sb][lane] = acc[0];   // the sum of this warp's lanes for value `lane` = (expert g, token t)
+         }
+         __syncthreads();
+-        if (warp < nt && lane < ne) {
+-            float s = 0.f;
+ #pragma unroll
+-            for (int i = 0; i < kWarps; ++i) s += red[warp][i][lane];
+-            logits[(size_t) (t0 + warp) * n_expert + eb + lane] = s;
++        for (int idx = threadIdx.x; idx < MT * 32; idx += kLogitThreads) {
++            const int sb = idx >> 5, l = idx & 31;
++            const int e = eb + sb * kEB + l / MT, t = l % MT;
++            if (e < e1 && t < nt) {
++                float sum = 0.f;
++#pragma unroll
++                for (int i = 0; i < kWarps; ++i) sum += red[par][i][sb][l];
++                logits[(size_t) (t0 + t) * n_expert + e] = sum;
++            }
+         }
+-        if (eb + kBatchE < e1) __syncthreads();
+     }
+ }
+ 
+@@ -242,7 +272,7 @@ template <typename W, int NV, int MT>
+ __global__ void __launch_bounds__(kLogitThreads)
+ router_logits_xreg_kernel(const float* __restrict__ x, const W* __restrict__ gate, int n_embd, int n_expert,
+                           int n_tokens, int e_per_block, float* __restrict__ logits) {
+-    __shared__ float red[MT][kLogitThreads / 32][32];
++    __shared__ float red[2][kLogitThreads / 32][MT][32];
+     router_logits_xreg_stage<W, NV, MT>(x, gate, n_embd, n_expert, n_tokens, e_per_block, (int) blockIdx.x,
+                                         (int) blockIdx.y, logits, red);
+ }
+@@ -710,6 +740,8 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
+     constexpr int kLaunchTok = kMaxTok * 65535;   // grid.y limit
+     // a prompt's many tokens: cache kXregTok token vectors in registers and sweep experts from L2
+     constexpr int kXregTok = 4;
++    constexpr int kXregBigTok = 16;       // a long chunk: 16 token vectors a block read each gate row a quarter as often
++    constexpr int kXregBigMinTok = 4096;  // from which the 16-token blocks still fill the card (a block takes all experts)
+     const bool xreg3 = a.n_embd == 4 * 3 * kLogitThreads;
+     const bool xreg5 = a.n_embd == 4 * 5 * kLogitThreads;
+     const bool rows2_2304 = n_tokens >= 2 && a.n_embd == 2304 && a.n_expert % 2 == 0;
+@@ -728,6 +760,11 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
+             const int e_per_block = (a.n_expert + blocks_e - 1) / blocks_e;
+             const int gx = (a.n_expert + e_per_block - 1) / e_per_block;
+             const dim3 grid(gx, (nt + kXregTok - 1) / kXregTok);
++            if (xreg3 && nt >= kXregBigMinTok) {
++                router_logits_xreg_kernel<W, 3, kXregBigTok><<<dim3(1, (nt + kXregBigTok - 1) / kXregBigTok), kLogitThreads, 0, st>>>(
++                    x + (size_t) t0 * a.n_embd, gate, a.n_embd, a.n_expert, nt, a.n_expert, logits + (size_t) t0 * a.n_expert);
++                continue;
++            }
+             if (xreg3)
+                 router_logits_xreg_kernel<W, 3, kXregTok><<<grid, kLogitThreads, 0, st>>>(
+                     x + (size_t) t0 * a.n_embd, gate, a.n_embd, a.n_expert, nt, e_per_block,
+diff --git a/tests/kernels/router_logits_parity.cpp b/tests/kernels/router_logits_parity.cpp
+new file mode 100644
+index 000000000..76e1f33b6
+--- /dev/null
++++ b/tests/kernels/router_logits_parity.cpp
+@@ -0,0 +1,150 @@
++// router_logits_bf16 on a prompt chunk (the many-token kernel) against the same call a few tokens at a time (the
++// one-row kernel) and against router_logits with the same weights as fp32, both bitwise, and against a double precision
++// sum (every output of a small chunk, a spread sample of a large one: max abs error, and max error relative to the sum of the absolute terms). Each chunk's logits also
++// print a checksum, to compare two builds of the kernel. --embd N picks the width (3072 default, 5120 the other many-token
++// kernel); --bench T [--reps N] times a T-token call.
++#include "basalt/kernels/router.hpp"
++
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++namespace {
++
++uint16_t to_bf16(float f) {
++    uint32_t u;
++    std::memcpy(&u, &f, 4);
++    return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
++}
++float from_bf16(uint16_t h) {
++    const uint32_t u = (uint32_t) h << 16;
++    float f;
++    std::memcpy(&f, &u, 4);
++    return f;
++}
++
++struct Rng {
++    uint64_t s = 0x9e3779b97f4a7c15ull;
++    float next() {   // uniform in [-1, 1)
++        s ^= s << 13, s ^= s >> 7, s ^= s << 17;
++        return (float) ((s >> 40) & 0xffffff) / 8388608.0f - 1.0f;
++    }
++};
++
++}  // namespace
++
++int main(int argc, char** argv) {
++    int dev_n = 0;
++    if (cudaGetDeviceCount(&dev_n) != cudaSuccess || dev_n == 0) {
++        std::printf("router_logits_parity: no CUDA device\n");
++        return 77;
++    }
++    basalt::kernels::RouterArgs a;
++    a.n_embd = 3072, a.n_expert = 512, a.k = 10;
++    int bench_t = 0, reps = 20;
++    for (int i = 1; i < argc; ++i) {
++        if (!std::strcmp(argv[i], "--bench") && i + 1 < argc) bench_t = std::atoi(argv[++i]);
++        else if (!std::strcmp(argv[i], "--reps") && i + 1 < argc) reps = std::atoi(argv[++i]);
++        else if (!std::strcmp(argv[i], "--embd") && i + 1 < argc) a.n_embd = std::atoi(argv[++i]);
++    }
++    const int E = a.n_embd, NE = a.n_expert;
++    const std::vector<int> sizes = bench_t ? std::vector<int>{bench_t} : std::vector<int>{1, 7, 64, 65, 100, 255, 256, 511, 512, 1000, 1024, 1500, 4095, 4096, 4099, 14800};
++    int max_t = 0;
++    for (int t : sizes) max_t = std::max(max_t, t);
++
++    Rng rng;
++    std::vector<float> x((size_t) max_t * E);
++    for (float& v : x) v = rng.next() * 4.0f;   // rows past a norm: a few units wide, so the sums have cancellation
++    std::vector<uint16_t> g((size_t) NE * E);
++    for (uint16_t& v : g) v = to_bf16(rng.next() * 0.05f);
++
++    std::vector<float> g32(g.size());
++    for (size_t i = 0; i < g.size(); ++i) g32[i] = from_bf16(g[i]);
++    float *dx = nullptr, *dl = nullptr, *dr = nullptr, *dg32 = nullptr;
++    uint16_t* dg = nullptr;
++    cudaMalloc(&dx, x.size() * 4);
++    cudaMalloc(&dg, g.size() * 2);
++    cudaMalloc(&dg32, g32.size() * 4);
++    cudaMalloc(&dl, (size_t) max_t * NE * 4);
++    cudaMalloc(&dr, (size_t) max_t * NE * 4);
++    cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
++    cudaMemcpy(dg, g.data(), g.size() * 2, cudaMemcpyHostToDevice);
++    cudaMemcpy(dg32, g32.data(), g32.size() * 4, cudaMemcpyHostToDevice);
++    cudaStream_t s;
++    cudaStreamCreate(&s);
++
++    int failures = 0;
++    for (int t : sizes) {
++        cudaMemset(dl, 0xff, (size_t) t * NE * 4);
++        cudaMemset(dr, 0xff, (size_t) t * NE * 4);
++        basalt::kernels::router_logits_bf16(dx, dg, t, a, dl, s);
++        for (int t0 = 0; t0 < t; t0 += 8)   // fewer than 64 tokens a call: the one-row kernel
++            basalt::kernels::router_logits_bf16(dx + (size_t) t0 * E, dg, std::min(8, t - t0), a, dr + (size_t) t0 * NE, s);
++        std::vector<float> ref((size_t) t * NE);
++        cudaStreamSynchronize(s);
++        cudaMemcpy(ref.data(), dr, ref.size() * 4, cudaMemcpyDeviceToHost);
++        std::vector<float> got32((size_t) t * NE);
++        cudaMemset(dr, 0xff, (size_t) t * NE * 4);
++        basalt::kernels::router_logits(dx, dg32, t, a, dr, s);   // the fp32 kernels' many-token path, same weights
++        cudaStreamSynchronize(s);
++        cudaMemcpy(got32.data(), dr, got32.size() * 4, cudaMemcpyDeviceToHost);
++        cudaStreamSynchronize(s);
++        if (const cudaError_t err = cudaGetLastError(); err != cudaSuccess) {
++            std::printf("router_logits_parity: T=%d: CUDA error: %s\n", t, cudaGetErrorString(err));
++            return 1;
++        }
++        std::vector<float> got((size_t) t * NE);
++        cudaMemcpy(got.data(), dl, got.size() * 4, cudaMemcpyDeviceToHost);
++        const bool same = std::memcmp(got.data(), ref.data(), got.size() * 4) == 0 && std::memcmp(got.data(), got32.data(), got.size() * 4) == 0;
++        // against a double precision sum: every output of a chunk of up to 256 tokens, else 4,096 spread over the chunk
++        const bool all = (size_t) t * NE <= 131072;
++        const size_t n_ref = all ? (size_t) t * NE : 4096;
++        double max_abs = 0, max_rel = 0;
++        for (size_t i = 0; i < n_ref; ++i) {
++            const size_t tt = all ? i / NE : (size_t) ((uint64_t) i * 2654435761u % (uint64_t) t);
++            const size_t e = all ? i % NE : (size_t) ((uint64_t) i * 40503u % (uint64_t) NE);
++            double d = 0, l1 = 0;
++            for (int c = 0; c < E; ++c) {
++                const double term = (double) from_bf16(g[e * E + c]) * (double) x[tt * E + c];
++                d += term;
++                l1 += std::fabs(term);
++            }
++            const double abs_err = std::fabs((double) got[tt * NE + e] - d);
++            max_abs = std::max(max_abs, abs_err);
++            max_rel = std::max(max_rel, abs_err / l1);   // relative to the sum of the absolute terms, the scale of a dot product's rounding error
++        }
++        uint64_t sum = 1469598103934665603ull;   // FNV-1a of the chunk's logits, to compare two builds of the test
++        for (const float v : got) {
++            uint32_t u;
++            std::memcpy(&u, &v, 4);
++            for (int b = 0; b < 4; ++b) sum = (sum ^ ((u >> (8 * b)) & 0xffu)) * 1099511628211ull;
++        }
++        const bool ok = same && max_rel < 1e-6;   // about 16 fp32 roundings of the sum of the absolute terms
++        std::printf("router_logits_parity: T=%5d: %s with the one-row kernel and the fp32 gate; vs double over %zu outputs: max abs %.2e max rel %.2e %s; fnv %016llx\n",
++                    t, same ? "bitwise equal" : "DIFFERENT", n_ref, max_abs, max_rel, ok ? "ok" : "FAIL", (unsigned long long) sum);
++        failures += !ok;
++    }
++    if (bench_t) {
++        cudaEvent_t e0, e1;
++        cudaEventCreate(&e0);
++        cudaEventCreate(&e1);
++        for (int i = 0; i < 3; ++i) basalt::kernels::router_logits_bf16(dx, dg, bench_t, a, dl, s);
++        cudaEventRecord(e0, s);
++        for (int i = 0; i < reps; ++i) basalt::kernels::router_logits_bf16(dx, dg, bench_t, a, dl, s);
++        cudaEventRecord(e1, s);
++        cudaEventSynchronize(e1);
++        float ms = 0;
++        cudaEventElapsedTime(&ms, e0, e1);
++        const double us = 1e3 * ms / reps, fma = (double) bench_t * NE * E;
++        std::printf("bench router_logits_bf16 T=%d n_expert=%d n_embd=%d: %.1f us/call, %.1f TFMA/s (%.1f TFLOP/s), x %.0f GB/s\n", bench_t,
++                    NE, E, us, fma / us * 1e-6, 2 * fma / us * 1e-6, (double) bench_t * E * 4 / us * 1e-3);
++    }
++    std::printf("router_logits_parity: %d failures\n", failures);
++    return failures ? 1 : 0;
++}
+-- 
+2.56.0.windows.4
+

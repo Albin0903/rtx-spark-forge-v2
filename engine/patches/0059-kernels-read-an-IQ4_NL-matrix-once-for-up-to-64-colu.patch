@@ -1,0 +1,200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 02:14:53 +0100
+Subject: [PATCH] kernels: read an IQ4_NL matrix once for up to 64 columns
+
+A decode window of 33 to 64 rows launched the 32-column kernel twice and streamed the matrix from memory twice. A CT = 8 instantiation runs both halves off each staged tile. Windows of 32 rows or fewer launch the same kernels as before; the parity test holds 33 to 64 columns bit for bit to the two launches they replace.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/kernels/cuda/native_mmvq_iq4nl_mma.cuh | 26 +++++--
+ tests/kernels/mmvq_iq4nl_parity.cpp        | 82 ++++++++++++++++++++--
+ 2 files changed, 96 insertions(+), 12 deletions(-)
+
+diff --git a/src/kernels/cuda/native_mmvq_iq4nl_mma.cuh b/src/kernels/cuda/native_mmvq_iq4nl_mma.cuh
+index 3a93aaaa5..c7a108b44 100644
+--- a/src/kernels/cuda/native_mmvq_iq4nl_mma.cuh
++++ b/src/kernels/cuda/native_mmvq_iq4nl_mma.cuh
+@@ -1,9 +1,14 @@
+-// src/kernels/cuda/native_mmvq_iq4nl_mma.cuh - IQ4_NL products of native_mmvq.cu on int8 tensor cores, 1 to 32 columns.
++// src/kernels/cuda/native_mmvq_iq4nl_mma.cuh - IQ4_NL products of native_mmvq.cu on int8 tensor cores, 1 to 64 columns.
+ //
+ // The weights are read once whatever the column count: a block of 16 rows stages them by contiguous 16-byte cp.async,
+ // kNlStages - 1 chunks ahead, the first before pdl_wait. A 32-value block's integer dot is exact in int32, so one mma.sync
+ // m16n8k32 s8 takes it for 16 rows x 8 columns. Warp w adds the terms (d_w * d_x) * dot of the blocks k % 8 == w in
+ // ascending k and the eight sums fold in a fixed tree: a column's bits do not depend on the columns beside it.
++//
++// A launch takes CT groups of 8 columns; the accumulators acc[CT][4] are the register budget, so CT <= 4 (32 columns)
++// keeps four blocks a SM and a wider window takes the CT = 8 instantiation, which runs the products of columns 0..63
++// off each staged tile before the next tile is requested, where two 32-column launches streamed the matrix twice. A
++// column's chunk order, its warp's blocks and the fold tree are the same whatever CT, so its bits are those launches'.
+ #pragma once
+ 
+ #include "native_mmvq_q80_mma.cuh"
+@@ -19,15 +24,19 @@
+ namespace basalt::kernels {
+ namespace {
+ 
+-constexpr int kNlMaxCols = 32;
++constexpr int kNlMaxCols = 32;          // columns the CT <= 4 instantiations take, their accumulator budget
++constexpr int kNlWideCols = 64;         // columns the CT = 8 instantiation reads each weight tile once for
+ constexpr int kNlChunk = 32;                 // 32-value blocks a stage holds per row
+ constexpr int kNlChunkBytes = kNlChunk * 18;   // 576 B = 36 x 16 B
+ constexpr int kNlStride = kNlChunkBytes + 16;  // 148 words: rows g land on distinct shared-memory banks
+ constexpr int kNlStages = 2;
+ static_assert(sizeof(IQ4NLBlock) == 18 && sizeof(Q81Block) == 36, "the blocks this stages");
+ 
++// acc[CT][4] lives in registers across the chunk loop: CT = 8 carries twice CT = 4's accumulators and needs more
++// registers than the 64 four blocks a SM leave a thread, so the wide instantiation guarantees two blocks a SM
++// instead. The shared memory below is unchanged and stays under 48 KB, so no cudaFuncSetAttribute is needed.
+ template<int CT>
+-__global__ void __launch_bounds__(256, 4) native_iq4_nl_mma_kernel(const uint8_t* __restrict__ w,
++__global__ void __launch_bounds__(256, CT <= 4 ? 4 : 2) native_iq4_nl_mma_kernel(const uint8_t* __restrict__ w,
+                                                                    const Q81Block* __restrict__ x, float* __restrict__ y,
+                                                                    int n_in, int n_out, int ncols) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+@@ -119,13 +128,18 @@ bool iq4_nl_mma_fits(const void* weights, int n_in) {
+ void launch_iq4_nl_mma(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
+     const auto* w = static_cast<const uint8_t*>(weights);
+     const dim3 grid(unsigned((n_out + 15) / 16));
+-    for (int c0 = 0; c0 < ncols; c0 += kNlMaxCols) {
+-        const int n = min(kNlMaxCols, ncols - c0);
++    // At most 32 columns take exactly the old launches; a wider window tiles at 64 so each weight tile is read once
++    // for up to 64 columns. A column's bits do not depend on the columns beside it, so the wide tile is bit-identical
++    // to the 32-column tiles it replaces (columns past ncols multiply a zero B fragment and add exact +0.0f).
++    const int tile = ncols > kNlMaxCols ? kNlWideCols : kNlMaxCols;
++    for (int c0 = 0; c0 < ncols; c0 += tile) {
++        const int n = min(tile, ncols - c0);
+         const auto* x = static_cast<const Q81Block*>(x_q8_1) + std::size_t(c0) * (n_in / 32);
+         float* yc = y + std::size_t(c0) * n_out;
+         if (n <= 8) launch_pdl(native_iq4_nl_mma_kernel<1>, grid, dim3(256), 0, s, w, x, yc, n_in, n_out, n);
+         else if (n <= 16) launch_pdl(native_iq4_nl_mma_kernel<2>, grid, dim3(256), 0, s, w, x, yc, n_in, n_out, n);
+-        else launch_pdl(native_iq4_nl_mma_kernel<4>, grid, dim3(256), 0, s, w, x, yc, n_in, n_out, n);
++        else if (n <= kNlMaxCols) launch_pdl(native_iq4_nl_mma_kernel<4>, grid, dim3(256), 0, s, w, x, yc, n_in, n_out, n);
++        else launch_pdl(native_iq4_nl_mma_kernel<8>, grid, dim3(256), 0, s, w, x, yc, n_in, n_out, n);
+     }
+ }
+ 
+diff --git a/tests/kernels/mmvq_iq4nl_parity.cpp b/tests/kernels/mmvq_iq4nl_parity.cpp
+index f13666079..b72f0e2a6 100644
+--- a/tests/kernels/mmvq_iq4nl_parity.cpp
++++ b/tests/kernels/mmvq_iq4nl_parity.cpp
+@@ -1,5 +1,7 @@
+-// tests/kernels/mmvq_iq4nl_parity.cpp - native_iq4_nl_mmvq against an FP64 product of the same q8_1 codes at 1 to 40
+-// columns, and every column's bits against the same column computed alone.
++// tests/kernels/mmvq_iq4nl_parity.cpp - native_iq4_nl_mmvq against an FP64 product of the same q8_1 codes at 1 to 64
++// columns, every column's bits against the same column computed alone, and the windows past 32 columns bit for bit
++// against two separate launches of at most 32 columns (the tiling the wide kernel replaces). --bench times 64 columns
++// in one launch against two of 32.
+ #include "basalt/kernels/native_mmvq.hpp"
+ 
+ #include <cuda_fp16.h>
+@@ -14,9 +16,10 @@
+ 
+ namespace bk = basalt::kernels;
+ 
+-int main() {
++int main(int argc, char** argv) {
++    const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
+     constexpr int kValues[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+-    constexpr int kCols = 40, kBlock = 18, kAct = 36;   // bytes of an IQ4_NL block and of a q8_1 block
++    constexpr int kCols = 64, kBlock = 18, kAct = 36;   // bytes of an IQ4_NL block and of a q8_1 block
+     int failures = 0;
+     for (const auto& [n_in, n_out] : {std::pair<int, int>{3072, 1040}, {4096, 768}, {768, 3072}, {2080, 256}}) {
+         std::mt19937 rng(n_in + n_out);
+@@ -28,7 +31,7 @@ int main() {
+             std::memcpy(&w[b * kBlock], &d, 2);
+             for (int i = 2; i < kBlock; ++i) w[b * kBlock + i] = (uint8_t) rng();
+         }
+-        std::vector<float> x((size_t) kCols * n_in), y((size_t) kCols * n_out), one(n_out);
++        std::vector<float> x((size_t) kCols * n_in), y((size_t) kCols * n_out), one(n_out), two((size_t) kCols * n_out);
+         for (float& v : x) v = nd(rng);
+         void *dw = nullptr, *dx = nullptr, *dq = nullptr, *dy = nullptr;
+         cudaMalloc(&dw, w.size()), cudaMalloc(&dx, x.size() * 4), cudaMalloc(&dq, act * kCols), cudaMalloc(&dy, y.size() * 4);
+@@ -57,7 +60,7 @@ int main() {
+                 ref[(size_t) c * n_out + r] = sum;
+                 top = std::max(top, std::fabs(sum));
+             }
+-        for (const int cols : {1, 2, 3, 4, 7, 8, 9, 16, 17, 32, 33, kCols}) {
++        for (const int cols : {1, 2, 3, 4, 7, 8, 9, 16, 17, 32, 33, 40, 48, 63, 64}) {
+             cudaMemset(dy, 0, y.size() * 4);
+             bk::native_iq4_nl_mmvq(dw, dq, static_cast<float*>(dy), n_in, n_out, cols, s);
+             cudaStreamSynchronize(s);
+@@ -76,7 +79,74 @@ int main() {
+                 std::printf("%d x %d, %d columns: max error %.1e of the largest output, last column %s\n", n_out, n_in, cols, err / top,
+                             same ? "bitwise the single call's" : "differs from the single call's");
+             failures += !ok;
++            if (cols > 32 && n_in % 256 == 0) {
++                // the same columns as two separate launches of at most 32 columns, the tiling the wide launch replaces
++                cudaMemset(dy, 0, y.size() * 4);
++                bk::native_iq4_nl_mmvq(dw, dq, static_cast<float*>(dy), n_in, n_out, 32, s);
++                bk::native_iq4_nl_mmvq(dw, static_cast<uint8_t*>(dq) + (size_t) 32 * act,
++                                       static_cast<float*>(dy) + (size_t) 32 * n_out, n_in, n_out, cols - 32, s);
++                cudaStreamSynchronize(s);
++                cudaMemcpy(two.data(), dy, (size_t) cols * n_out * 4, cudaMemcpyDeviceToHost);
++                const bool wide = std::memcmp(two.data(), y.data(), (size_t) cols * n_out * 4) == 0;
++                if (!wide) std::printf("FAIL ");
++                std::printf("%d x %d, %d columns: one launch %s two of at most 32, bit for bit\n", n_out, n_in, cols,
++                            wide ? "bitwise" : "DIFFERS from");
++                failures += !wide;
++            }
++        }
++        cudaStreamDestroy(s);
++        cudaFree(dw), cudaFree(dx), cudaFree(dq), cudaFree(dy);
++    }
++    if (bench) {
++        // 64 columns in one launch against two of 32, event-timed on the stream in ABBA order. The matrix (1.7 MB)
++        // may stay in L2 between iterations, so the line compares the launches and the traffic they issue, not cold DRAM.
++        constexpr int bIn = 4096, bOut = 768, bCols = 64;
++        const size_t bAct = (size_t) bIn / 32 * kAct, bBlocks = (size_t) bOut * (bIn / 32);
++        std::mt19937 rng(7);
++        std::normal_distribution<float> nd(0.f, 1.f);
++        std::vector<uint8_t> w(bBlocks * kBlock);
++        for (size_t b = 0; b < bBlocks; ++b) {
++            const half d = __float2half(0.01f * (1.f + 0.5f * nd(rng)));
++            std::memcpy(&w[b * kBlock], &d, 2);
++            for (int i = 2; i < kBlock; ++i) w[b * kBlock + i] = (uint8_t) rng();
+         }
++        std::vector<float> x((size_t) bCols * bIn);
++        for (float& v : x) v = nd(rng);
++        void *dw = nullptr, *dx = nullptr, *dq = nullptr, *dy = nullptr;
++        cudaMalloc(&dw, w.size()), cudaMalloc(&dx, x.size() * 4), cudaMalloc(&dq, bAct * bCols),
++            cudaMalloc(&dy, (size_t) bCols * bOut * 4);
++        cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
++        cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
++        cudaStream_t s;
++        cudaStreamCreate(&s);
++        bk::native_quantize_q8_1(static_cast<const float*>(dx), dq, bIn, bCols, s);
++        cudaStreamSynchronize(s);
++        auto run = [&](bool two32) {
++            if (two32) {
++                bk::native_iq4_nl_mmvq(dw, dq, static_cast<float*>(dy), bIn, bOut, 32, s);
++                bk::native_iq4_nl_mmvq(dw, static_cast<uint8_t*>(dq) + 32 * bAct,
++                                       static_cast<float*>(dy) + (size_t) 32 * bOut, bIn, bOut, 32, s);
++            } else {
++                bk::native_iq4_nl_mmvq(dw, dq, static_cast<float*>(dy), bIn, bOut, bCols, s);
++            }
++        };
++        auto time_it = [&](bool two32) {
++            constexpr int kIters = 20;
++            for (int i = 0; i < 3; ++i) run(two32);   // warm-up
++            cudaEvent_t a, b;
++            cudaEventCreate(&a), cudaEventCreate(&b);
++            cudaEventRecord(a, s);
++            for (int i = 0; i < kIters; ++i) run(two32);
++            cudaEventRecord(b, s);
++            cudaEventSynchronize(b);
++            float ms = 0;
++            cudaEventElapsedTime(&ms, a, b);
++            cudaEventDestroy(a), cudaEventDestroy(b);
++            return ms / kIters;
++        };
++        const float a1 = time_it(false), b1 = time_it(true), b2 = time_it(true), a2 = time_it(false);
++        std::printf("mmvq_iq4nl bench %d x %d, 64 columns: one launch %.3f ms, two of 32 %.3f ms\n", bOut, bIn,
++                    0.5f * (a1 + a2), 0.5f * (b1 + b2));
+         cudaStreamDestroy(s);
+         cudaFree(dw), cudaFree(dx), cudaFree(dq), cudaFree(dy);
+     }
+-- 
+2.56.0.windows.4
+

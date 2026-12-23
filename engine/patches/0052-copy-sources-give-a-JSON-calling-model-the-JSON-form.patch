@@ -1,0 +1,409 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 00:42:50 +0100
+Subject: [PATCH] copy sources: give a JSON-calling model the JSON form of
+ files read raw; skip the drafter launch on a copy the grammar accepts
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ include/basalt/program/grammar/guard.hpp    |  9 ++++
+ include/basalt/spec/suffix_drafter.hpp      | 12 +++--
+ serve/copy_source.py                        |  7 +--
+ serve/service_prompt.py                     |  8 +--
+ serve/tests/test_copy_source.py             |  6 +++
+ src/program/grammar/guard.cpp               | 54 ++++++++++++++++-----
+ src/program/serve/session_runtime.hpp       | 10 +++-
+ src/program/serve/slot_window.cpp           | 12 +++--
+ tests/program/grammar_guard_drafts_test.cpp | 40 +++++++++++++++
+ tests/spec/suffix_drafter_test.cpp          | 33 +++++++------
+ 10 files changed, 150 insertions(+), 41 deletions(-)
+
+diff --git a/include/basalt/program/grammar/guard.hpp b/include/basalt/program/grammar/guard.hpp
+index cb7df60d5..f7866a2bd 100644
+--- a/include/basalt/program/grammar/guard.hpp
++++ b/include/basalt/program/grammar/guard.hpp
+@@ -94,6 +94,12 @@ public:
+     DraftRefinement refine_drafts(int32_t* drafts, int n_in, int max_k, bool allow_append = true,
+                                   bool allow_extend = true, bool record_stats = true, int max_extend_kept = -1);
+ 
++    /// Whether the grammar accepts every one of drafts[0..n) from the current state: a const look that feeds them in
++    /// order through feed_state on a copy of the parse state, with refine_drafts' fast paths that answer without
++    /// copying a GrammarState whose inactive trigger tail can be large. Neither *this nor the drafts change and no
++    /// statistic moves. A guard that is off, a null drafts or n <= 0 accept everything.
++    bool accepts_drafts(const int32_t* drafts, int n) const;
++
+     /// Tokenizes uniquely forced grammar continuations from the current state into out[0..max_k) without mutating
+     /// *this; returns the number of tokens written.
+     int propose_drafts(int max_k, int32_t* out) const;
+@@ -123,6 +129,9 @@ private:
+     // 1: fed, 0: not allowed
+     bool feed(int32_t token) { return feed_state(state_, token); }
+     bool feed_state(State& s, int32_t token) const;
++    /// How many of drafts[0..n) pass the ban_think_ rules alone (no grammar attached): the thinking ban and the block
++    /// rules after a header, as feed_state's ban block applies them.
++    int ban_only_prefix(const int32_t* drafts, int n) const;
+     int propose_from(State& cur, int max_add, int32_t* out) const;
+     void build_first_mask();
+     bool opens_block(int32_t token) const;
+diff --git a/include/basalt/spec/suffix_drafter.hpp b/include/basalt/spec/suffix_drafter.hpp
+index 9560c594f..49f9e985f 100644
+--- a/include/basalt/spec/suffix_drafter.hpp
++++ b/include/basalt/spec/suffix_drafter.hpp
+@@ -55,10 +55,14 @@ public:
+     int fill_tokens(int window) const { return window - 1 < fill_cap_ ? window - 1 : fill_cap_; }
+ 
+     /// Whether a lookup proposal may replace this round's drafter launch: a long match behind the tail, proposals that
+-    /// fill the window (fill_tokens), and a policy that trusts the lookup. A request whose grammar is on never skips:
+-    /// the grammar may prune every lookup proposal, and the launch is what leaves the neural drafts behind them.
+-    bool replaces_launch(int match, int proposals, int window, bool policy_trusts, bool grammar) const {
+-        return window >= 2 && !grammar && policy_trusts && match >= 2 * LONG_ORDER && proposals >= fill_tokens(window);
++    /// fill the window (fill_tokens), and a policy that trusts the lookup. A grammar that is on (grammar_on) refuses
++    /// the skip only when it does not accept the first fill_tokens(window) proposals (grammar_accepts, asked of the
++    /// guard by the caller): a prune that cuts every lookup proposal would leave no neural draft behind, and the
++    /// launch is what makes one.
++    bool replaces_launch(int match, int proposals, int window, bool policy_trusts, bool grammar_on,
++                         bool grammar_accepts) const {
++        return window >= 2 && policy_trusts && match >= 2 * LONG_ORDER && proposals >= fill_tokens(window) &&
++               (!grammar_on || grammar_accepts);
+     }
+ 
+     explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19,
+diff --git a/serve/copy_source.py b/serve/copy_source.py
+index f33740940..56aaeabc7 100644
+--- a/serve/copy_source.py
++++ b/serve/copy_source.py
+@@ -15,7 +15,7 @@ MIN_RUN = 3                     # a numbered run shorter than this is not a file
+ MIN_LINES = 3                   # a JSON-escaped text with fewer lines than this is not a file either
+ 
+ 
+-def copy_sources(messages, max_chars: int) -> str:
++def copy_sources(messages, max_chars: int, plain: bool = False) -> str:
+     """The cleaned copy sources of `messages`' tool results, newest first, at most `max_chars` characters.
+ 
+     Tool messages (role "tool", and user messages holding tool_result parts) are read newest first. A content that is
+@@ -24,7 +24,8 @@ def copy_sources(messages, max_chars: int) -> str:
+     cat -n's padded `    12<TAB>code`, `12: code`, `12→code`) gives the run's code with the number and separator
+     stripped and the code's own indentation kept. A text that came out of JSON and has at least MIN_LINES lines is a
+     source whole when it has no numbered run: it was escaped in the prompt, so the drafter cannot copy it from
+-    there. Plain text without numbers gives nothing (the drafter already copies it). Identical blocks appear once,
++    there. Plain text without numbers gives nothing (the drafter already copies it), unless `plain` asks for it: a
++    model that writes its calls as JSON cannot copy a file read raw across a line end. Identical blocks appear once,
+     and whole blocks are added until `max_chars` is reached. Odd input (non-dict messages, non-string content,
+     broken JSON) is skipped, never raised on.
+     """
+@@ -39,7 +40,7 @@ def copy_sources(messages, max_chars: int) -> str:
+         if stop:
+             break
+         for text, escaped in _texts_of(message):
+-            for block in _blocks_of(text, escaped):
++            for block in _blocks_of(text, escaped or plain):
+                 if block in seen:
+                     continue
+                 add = len(block) + (1 if out else 0)     # the "\n" the join puts before it
+diff --git a/serve/service_prompt.py b/serve/service_prompt.py
+index f5d5504c6..fd04b2cc0 100644
+--- a/serve/service_prompt.py
++++ b/serve/service_prompt.py
+@@ -197,11 +197,13 @@ class ServicePrompt:
+         if not self.copy_sources:
+             return []
+         text = copy_source.copy_sources(messages, COPY_SOURCE_MAX_CHARS)
++        if self.dialect.json_call_text:
++            # the model writes a file into a call as JSON (`\n`, `\"`) and into its answer as it is: give both forms,
++            # the JSON one of a file read raw too (its raw form is already in the prompt)
++            whole = copy_source.copy_sources(messages, COPY_SOURCE_MAX_CHARS, plain=True)
++            text = "\n".join(part for part in (text, json.dumps(whole, ensure_ascii=False)[1:-1]) if part)
+         if not text:
+             return []
+-        if self.dialect.json_call_text:
+-            # the model writes a file into a call as JSON (`\n`, `\"`) and into its answer as it is: give both forms
+-            text += "\n" + json.dumps(text, ensure_ascii=False)[1:-1]
+         with self.copyref_lock:
+             ids = self.copyref_cache.get(text)
+             if ids is not None:
+diff --git a/serve/tests/test_copy_source.py b/serve/tests/test_copy_source.py
+index 86926a8d5..93fda2754 100644
+--- a/serve/tests/test_copy_source.py
++++ b/serve/tests/test_copy_source.py
+@@ -143,6 +143,12 @@ class CopyrefIds(unittest.TestCase):
+         self.assertEqual(bytes(self.svc.copyref_ids(tool('1|a "q"\n2|b\n3|c'))).decode(),
+                          'a "q"\nb\nc\na \\"q\\"\\nb\\nc')
+ 
++    def test_a_model_that_writes_calls_as_json_gets_the_json_form_of_a_raw_file(self):
++        self.svc.dialect.json_call_text = True
++        self.addCleanup(self.svc.dialect.__dict__.pop, "json_call_text", None)
++        self.assertEqual(bytes(self.svc.copyref_ids(tool('a "q"\nb\nc'))).decode(), 'a \\"q\\"\\nb\\nc')
++        self.assertEqual(self.svc.copyref_ids(tool("two\nlines")), [])
++
+     def test_the_setting_turns_it_off(self):
+         svc = Service(self.engine, self.tok, TEMPLATE, copy_sources=False)
+         self.assertEqual(svc.copyref_ids(self.messages), [])
+diff --git a/src/program/grammar/guard.cpp b/src/program/grammar/guard.cpp
+index 8596e7d6b..ca8af2d95 100644
+--- a/src/program/grammar/guard.cpp
++++ b/src/program/grammar/guard.cpp
+@@ -354,28 +354,29 @@ int Guard::propose_drafts(int max_k, int32_t* out) const {
+     return propose_from(cur, max_k, out);
+ }
+ 
++int Guard::ban_only_prefix(const int32_t* drafts, int n) const {
++    bool after = state_.after_header;
++    int kept = 0;
++    for (; kept < n; ++kept) {
++        const int32_t tok = drafts[kept];
++        if (tok == pv_.think_open) break;
++        if (after && !(tok == pv_.answer_open && !must_call_) && !opens_block(tok)) break;
++        after = tok == pv_.block_header;
++    }
++    return kept;
++}
++
+ Guard::DraftRefinement Guard::refine_drafts(int32_t* drafts, int n_in, int max_k, bool allow_append,
+                                             bool allow_extend, bool record_stats, int max_extend_kept) {
+     if (n_in < 0) n_in = 0;
+     if (max_k < 0) max_k = 0;
+     DraftRefinement res{n_in, n_in, false, false};
+     if (!on_ || drafts == nullptr || (n_in == 0 && max_k == 0)) return res;
+-    auto check_ban_only = [&]() -> int {
+-        bool after = state_.after_header;
+-        int kept = 0;
+-        for (; kept < n_in; ++kept) {
+-            const int32_t tok = drafts[kept];
+-            if (tok == pv_.think_open) break;
+-            if (after && !(tok == pv_.answer_open && !must_call_) && !opens_block(tok)) break;
+-            after = tok == pv_.block_header;
+-        }
+-        return kept;
+-    };
+     // Fast paths that avoid cloning GrammarState (whose inactive trigger tail/pieces can be large):
+     // 1. ban_think_-only (no grammar attached)
+     if (!has_grammar_) {
+         if (!ban_think_ || n_in == 0) return res;
+-        const int kept = check_ban_only();
++        const int kept = ban_only_prefix(drafts, n_in);
+         res.n = res.kept = kept;
+         res.pruned = kept < n_in;
+         if (record_stats && res.pruned) drafts_pruned_ += (int64_t) (n_in - kept);
+@@ -405,7 +406,7 @@ Guard::DraftRefinement Guard::refine_drafts(int32_t* drafts, int n_in, int max_k
+         if (n_in == 0) return res;
+         if (state_.st.has_patterns() || state_.st.tail_size() > 64) {
+             if (!ban_think_) return res;
+-            const int kept = check_ban_only();
++            const int kept = ban_only_prefix(drafts, n_in);
+             res.n = res.kept = kept;
+             res.pruned = kept < n_in;
+             if (record_stats && res.pruned) drafts_pruned_ += (int64_t) (n_in - kept);
+@@ -434,6 +435,33 @@ Guard::DraftRefinement Guard::refine_drafts(int32_t* drafts, int n_in, int max_k
+     return res;
+ }
+ 
++bool Guard::accepts_drafts(const int32_t* drafts, int n) const {
++    if (!on_ || drafts == nullptr || n <= 0) return true;
++    // refine_drafts' fast paths, which answer without copying the parse state (an inactive trigger's tail can be
++    // large); what they let through, feed_state accepts too.
++    if (!has_grammar_) return !ban_think_ || ban_only_prefix(drafts, n) == n;
++    if (state_.thinking && !ban_think_) {
++        // inside a thinking block every draft passes unless one closes the block, opens a new one or ends the reply
++        bool need_full = false;
++        for (int i = 0; i < n; ++i) {
++            const int32_t tok = drafts[i];
++            if (tok == pv_.think_close || (state_.blocks && (tok == pv_.block_header || is_end(tok)))) {
++                need_full = true;
++                break;
++            }
++        }
++        if (!need_full) return true;
++    }
++    // an inactive lazy grammar allows everything, and copying its unbounded trigger tail per look would scale with
++    // the generated length
++    if (!state_.st.active() && !state_.blocks && (state_.st.has_patterns() || state_.st.tail_size() > 64))
++        return !ban_think_ || ban_only_prefix(drafts, n) == n;
++    State cur = state_;   // small and cheap to copy, as refine_drafts' speculative lookahead does
++    for (int i = 0; i < n; ++i)
++        if (!feed_state(cur, drafts[i])) return false;
++    return true;
++}
++
+ int Guard::scan(const int32_t* out, int rows, int first, bool count_window) {
+     const auto t0 = std::chrono::steady_clock::now();
+     int miss = -1;
+diff --git a/src/program/serve/session_runtime.hpp b/src/program/serve/session_runtime.hpp
+index 77719904d..c12ef8e5e 100644
+--- a/src/program/serve/session_runtime.hpp
++++ b/src/program/serve/session_runtime.hpp
+@@ -280,8 +280,16 @@ public:
+         if (rt_.sfx && ppl == nullptr && a >= e0) {
+             int pre_match = 0;
+             const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data(), &pre_match);
++            // A grammar on refuses the skip only when it would prune the lookup proposals: ask it whether it accepts
++            // the first fill_tokens ones (the rows the window would carry). A prune that cuts every lookup proposal
++            // would leave no neural draft behind, and the launch is what makes one.
++            bool grammar_accepts = false;
++            if (grammar_window && gguard != nullptr) {
++                const int need = rt_.sfx->fill_tokens(max_window());
++                if (pre_k >= need) grammar_accepts = gguard->accepts_drafts(sbuf_.data(), need);
++            }
+             if (rt_.sfx->replaces_launch(pre_match, pre_k, max_window(),
+-                                         rt_.policy->lookup_rate(pre_match) >= 0.90, grammar_window)) {
++                                         rt_.policy->lookup_rate(pre_match) >= 0.90, grammar_window, grammar_accepts)) {
+                 if (draft_log_ != nullptr) {   // --draft-log: one line per skipped drafter launch (the K counter)
+                     std::fprintf(draft_log_, "K %d %d %d\n", pre_match, pre_k, max_window());
+                 }
+diff --git a/src/program/serve/slot_window.cpp b/src/program/serve/slot_window.cpp
+index 8be3a6b78..e949cdec8 100644
+--- a/src/program/serve/slot_window.cpp
++++ b/src/program/serve/slot_window.cpp
+@@ -316,10 +316,16 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
+     if (w.want > 0 && sl.sfx && lone_round) {
+         const int k = sl.sfx->propose(s.max_window() - 1, sl.sbuf.data());
+         const int m = sl.sfx->last_match();
+-        // a request whose grammar is on never skips: refine_drafts may prune every lookup proposal, and the launch is
+-        // what leaves the neural drafts behind them
+         const bool grammar_window = sl.guard != nullptr && sl.guard->on();
+-        if (sl.sfx->replaces_launch(m, k, s.max_window(), bpolicy->lookup_rate(m) >= 0.90, grammar_window)) {
++        // A grammar on refuses the skip only when it would prune the lookup proposals: ask it whether it accepts the
++        // first fill_tokens ones (the rows the window would carry). A prune that cuts every lookup proposal would
++        // leave no neural draft behind, and the launch is what makes one.
++        bool grammar_accepts = false;
++        if (grammar_window) {
++            const int need = sl.sfx->fill_tokens(s.max_window());
++            if (k >= need) grammar_accepts = sl.guard->accepts_drafts(sl.sbuf.data(), need);
++        }
++        if (sl.sfx->replaces_launch(m, k, s.max_window(), bpolicy->lookup_rate(m) >= 0.90, grammar_window, grammar_accepts)) {
+             w.want = 0;
+             w.sfx_skip = m;
+             w.sfx_skip_k = k;
+diff --git a/tests/program/grammar_guard_drafts_test.cpp b/tests/program/grammar_guard_drafts_test.cpp
+index 36f36cfcb..0edff8f48 100644
+--- a/tests/program/grammar_guard_drafts_test.cpp
++++ b/tests/program/grammar_guard_drafts_test.cpp
+@@ -100,6 +100,41 @@ void guard_drafts_cases(const PackVocab& pv, const std::string& jo, std::string&
+             // Every proposed token is accepted by Guard::scan
+             CHECK(g.scan(d4, r4.n, 0) == -1);
+         }
++        // 2b) Guard::accepts_drafts: the const look a lookup skip asks before it replaces a drafter's launch
++        {
++            // a guard that is off, a null buffer and an empty look accept everything
++            {
++                Guard g(dpv);
++                const int32_t d[2] = {15, 15};
++                CHECK(g.accepts_drafts(d, 2) && g.accepts_drafts(d, 0) && g.accepts_drafts(nullptr, 2));
++            }
++            // an active grammar: every draft must pass in order, and the look moves neither the state nor the counters
++            {
++                Guard g(dpv);
++                CHECK(g.begin(two_tools, nullptr, 0, err));
++                const int32_t opened[] = {0, 2, 3, 4};   // <tool_call>\n<function=get_
++                CHECK(g.scan(opened, 4, 0) == -1);
++                const int32_t good[] = {5, 7, 8, 9, 7};   // weather >\n <parameter= city >\n
++                const int32_t bad[] = {5, 15, 11};        // weather, hello (illegal here), Paris
++                const int64_t w0 = g.windows(), p0 = g.drafts_pruned(), a0 = g.drafts_proposed();
++                CHECK(g.accepts_drafts(good, 5));
++                CHECK(g.accepts_drafts(bad, 1));           // the first draft alone passes
++                CHECK(!g.accepts_drafts(bad, 3));          // refused at the second draft
++                CHECK(g.windows() == w0 && g.drafts_pruned() == p0 && g.drafts_proposed() == a0);
++                CHECK(g.scan(bad, 3, 0) == 1);             // the state did not move: the miss is still at row 1
++            }
++            // an inactive lazy grammar: the look fires its trigger on a copy only, so the guard stays inactive
++            {
++                Guard g(dpv);
++                CHECK(g.begin(two_tools, nullptr, 0, err));
++                const int32_t trigger[] = {0};             // <tool_call>
++                const int32_t hello[] = {15};
++                CHECK(g.accepts_drafts(trigger, 1));
++                CHECK(g.scan(hello, 1, 0) == -1);          // free text still passes: the trigger did not fire
++                int32_t prop[4] = {};
++                CHECK(g.propose_drafts(4, prop) == 0);     // and nothing is proposed yet
++            }
++        }
+         // 3) Thinking block defers forced proposals; drafts crossing </think> prune illegal post-think tokens
+         {
+             const std::string jreq =
+@@ -211,11 +246,14 @@ void guard_drafts_cases(const PackVocab& pv, const std::string& jo, std::string&
+             int32_t td[6] = {12, 12, 12};
+             auto r1 = gt.refine_drafts(td, 3, 6, true, true);
+             CHECK(r1.n == 3 && !r1.pruned && !r1.added);
++            CHECK(gt.accepts_drafts(td, 3));   // the look takes the same thinking passthrough
+             int32_t out_p[4] = {};
+             CHECK(gt.propose_drafts(4, out_p) == 0);   // nothing proposed while thinking
+             int32_t td2[6] = {12, 7, 12};   // text, </think>, illegal 'hello' (grammar expects '{')
+             auto r2 = gt.refine_drafts(td2, 3, 6, true, true);
+             CHECK(r2.pruned && r2.added && r2.n == 3 && td2[0] == 12 && td2[1] == 7 && td2[2] == 0);
++            const int32_t td2_look[3] = {12, 7, 12};
++            CHECK(gt.accepts_drafts(td2_look, 2) && !gt.accepts_drafts(td2_look, 3));
+ 
+             // 2. record_stats=false leaves drafts_pruned() and drafts_proposed() untouched.
+             const int64_t p0 = gt.drafts_pruned(), a0 = gt.drafts_proposed();
+@@ -236,6 +274,7 @@ void guard_drafts_cases(const PackVocab& pv, const std::string& jo, std::string&
+             int32_t rd[4] = {12, 12, 12};
+             auto rr = gr.refine_drafts(rd, 3, 4, true, true);
+             CHECK(rr.n == 3 && !rr.pruned && !rr.added);
++            CHECK(gr.accepts_drafts(rd, 3));   // the look over the long inactive tail answers without copying it
+             CHECK(gr.propose_drafts(4, out_p) == 0);
+ 
+             // 4. ban_think-only (!has_grammar_): prunes <think> without cloning GrammarState.
+@@ -251,6 +290,7 @@ void guard_drafts_cases(const PackVocab& pv, const std::string& jo, std::string&
+             int32_t bd[4] = {4, 1, 4};   // hello, <|thought|> (banned), hello
+             auto rb = gb.refine_drafts(bd, 3, 4, true, true);
+             CHECK(rb.pruned && !rb.added && rb.n == 1 && bd[0] == 4);
++            CHECK(gb.accepts_drafts(bd, 1) && !gb.accepts_drafts(bd, 3));   // the look refuses the banned token too
+         }
+         // 6) basalt-bench `-t grammar` schema: matches conv.ids multi-field JSON schema, tests kept/max_extend_kept
+         //    gating, and verifies scan(..., count_window=false) does not double-count windows after redraw().
+diff --git a/tests/spec/suffix_drafter_test.cpp b/tests/spec/suffix_drafter_test.cpp
+index 6d6ac42b4..ea393f0ab 100644
+--- a/tests/spec/suffix_drafter_test.cpp
++++ b/tests/spec/suffix_drafter_test.cpp
+@@ -484,7 +484,8 @@ void unit_tests() {
+         check(wide.fill_tokens(8) == 7 && wide.fill_tokens(16) == 15 && wide.fill_tokens(32) == 31,
+               "a raised cap asks for the window's own room at every width");
+     }
+-    {   // the shortcut's own test: a long match, proposals that fill the window, a trusting policy, and no grammar
++    {   // the shortcut's own test: a long match, proposals that fill the window, a trusting policy, and a grammar
++        // that either accepts the proposals or refuses them
+         using S = SuffixDrafter;
+         check(S::lookup_rows(4, 16, 100, true) == 16, "a lookup can fill the verifier beyond a short neural chain");
+         check(S::lookup_rows(4, 16, 100, false) == 4, "sampled continuations keep the normal width");
+@@ -492,22 +493,26 @@ void unit_tests() {
+         check(S::lookup_rows(4, 16, 4, true) == 4, "a KV boundary keeps the normal width");
+         check(S::lookup_rows(1, 1, 100, true) == 1, "disabled drafting stays disabled");
+         SuffixDrafter d;   // the default cap: every model without a per-token side table runs this
+-        check(d.replaces_launch(16, 7, 8, true, false), "a window of 8 with 7 proposals skips the launch");
+-        check(d.replaces_launch(16, 8, 9, true, false), "a window of 9 with 8 proposals also skips: the old fixed test passed here");
+-        check(!d.replaces_launch(16, 6, 8, true, false), "one proposal short of the window's fill does not skip");
+-        check(!d.replaces_launch(16, 7, 16, true, false), "a wider window asks for LONG_ORDER proposals, not its own room");
+-        check(d.replaces_launch(16, 8, 16, true, false), "a wider window with LONG_ORDER proposals skips");
+-        check(!d.replaces_launch(15, 7, 8, true, false), "a match under twice LONG_ORDER does not skip");
+-        check(!d.replaces_launch(16, 7, 8, false, false), "a policy that distrusts the lookup does not skip");
+-        check(!d.replaces_launch(16, 7, 8, true, true), "a grammar request never skips: its prune needs the neural drafts");
+-        check(!d.replaces_launch(16, 0, 1, true, false) && !d.replaces_launch(16, 0, 0, true, false),
++        check(d.replaces_launch(16, 7, 8, true, false, false), "a window of 8 with 7 proposals skips the launch");
++        check(d.replaces_launch(16, 8, 9, true, false, false), "a window of 9 with 8 proposals also skips: the old fixed test passed here");
++        check(!d.replaces_launch(16, 6, 8, true, false, false), "one proposal short of the window's fill does not skip");
++        check(!d.replaces_launch(16, 7, 16, true, false, false), "a wider window asks for LONG_ORDER proposals, not its own room");
++        check(d.replaces_launch(16, 8, 16, true, false, false), "a wider window with LONG_ORDER proposals skips");
++        check(!d.replaces_launch(15, 7, 8, true, false, false), "a match under twice LONG_ORDER does not skip");
++        check(!d.replaces_launch(16, 7, 8, false, false, false), "a policy that distrusts the lookup does not skip");
++        check(d.replaces_launch(16, 7, 8, true, true, true), "a grammar that accepts the proposals lets the lookup skip the launch");
++        check(!d.replaces_launch(16, 7, 8, true, true, false), "a grammar that refuses them keeps the launch: its prune needs the neural drafts");
++        check(!d.replaces_launch(15, 7, 8, true, true, true), "an accepting grammar does not mend a short match");
++        check(!d.replaces_launch(16, 0, 1, true, false, false) && !d.replaces_launch(16, 0, 0, true, false, false),
+               "a window of one or none never skips: it carries no proposal");
+         // the raised cap (a model with a per-token side table): the window's whole room at every width
+         SuffixDrafter wide(3, 32, 1u << 19, 32);
+-        check(wide.replaces_launch(16, 15, 16, true, false), "a raised cap lets a window of 16 with 15 proposals skip");
+-        check(!wide.replaces_launch(16, 14, 16, true, false), "one proposal short of a wide window's room does not skip");
+-        check(wide.replaces_launch(31, 31, 32, true, false), "a window of 32 with 31 proposals skips");
+-        check(!wide.replaces_launch(31, 30, 32, true, false), "a window of 32 with 30 proposals does not skip");
++        check(wide.replaces_launch(16, 15, 16, true, false, false), "a raised cap lets a window of 16 with 15 proposals skip");
++        check(!wide.replaces_launch(16, 14, 16, true, false, false), "one proposal short of a wide window's room does not skip");
++        check(wide.replaces_launch(31, 31, 32, true, false, false), "a window of 32 with 31 proposals skips");
++        check(!wide.replaces_launch(31, 30, 32, true, false, false), "a window of 32 with 30 proposals does not skip");
++        check(wide.replaces_launch(31, 31, 32, true, true, true), "an accepting grammar lets a wide window skip too");
++        check(!wide.replaces_launch(31, 31, 32, true, true, false), "a refusing grammar keeps a wide window's launch");
+     }
+     {   // min_match < 3 clamps both min_match_ and max_match_ to at least 3
+         SuffixDrafter d(1, 2, 1024);
+-- 
+2.56.0.windows.4
+

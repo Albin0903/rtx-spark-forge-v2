@@ -1,0 +1,601 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:59:45 +0100
+Subject: [PATCH] serve: agents that start together read their shared prompt
+ once
+
+A read that waiting requests share saves its running state at the end of each part; they copy the cells and the state from that session instead of reading the prefix again (--prompt-cache-share, 1024 tokens by default, 0 = off). Mistral 5 gets the cell copy between sessions that Qwen4 already had.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ cmake/cpu_prefill_libs.cmake                 |   1 +
+ data/flags.toml                              |   3 +
+ docs/configuration/basalt_config.schema.json |   1 +
+ docs/configuration/index.md                  |   1 +
+ include/basalt/core/conversation_cache.hpp   |   5 +-
+ include/basalt/model/adapter.hpp             |   4 +
+ include/basalt/model/flag_defaults.hpp       |   1 +
+ include/basalt/model/flag_table.inc          |   3 +-
+ include/basalt/program/options.hpp           |   4 +
+ src/models/mistral5/session_internal.hpp     |   5 +
+ src/models/mistral5/session_state.cpp        |  22 ++++
+ src/program/cli/arguments.cpp                |   1 +
+ src/program/cli/flag_help.inc                |   3 +
+ src/program/serve/prompt_parts.hpp           |  28 ++++++
+ src/program/serve/request_restore.cpp        |  27 +++++
+ src/program/serve/runtime.cpp                |   4 +-
+ src/program/serve/session_request_read.cpp   |  31 ++++++
+ src/program/serve/session_runtime.hpp        |   9 ++
+ src/program/serve/session_write.cpp          |  23 +++++
+ src/program/serve/state.hpp                  |   4 +
+ tests/program/program_header_suite_main.cpp  |   2 +
+ tests/program/share_prefix_test.cpp          | 100 +++++++++++++++++++
+ 22 files changed, 278 insertions(+), 4 deletions(-)
+ create mode 100644 tests/program/share_prefix_test.cpp
+
+diff --git a/cmake/cpu_prefill_libs.cmake b/cmake/cpu_prefill_libs.cmake
+index b028b99c4..69ba516b0 100644
+--- a/cmake/cpu_prefill_libs.cmake
++++ b/cmake/cpu_prefill_libs.cmake
+@@ -39,6 +39,7 @@ if(BUILD_TESTING)
+     tests/program/prefix_anchor_test.cpp
+     tests/program/park_mount_test.cpp
+     tests/program/prompt_parts_test.cpp
++    tests/program/share_prefix_test.cpp
+     tests/program/batch_plan_test.cpp
+     tests/program/park_route_test.cpp
+     tests/program/media_cache_test.cpp)
+diff --git a/data/flags.toml b/data/flags.toml
+index 0fe7f8052..dcf68b412 100644
+--- a/data/flags.toml
++++ b/data/flags.toml
+@@ -101,6 +101,9 @@ eos-ids.doc = {binary = "engine", default = "the pack's", text = "The end-of-tur
+ prompt-cache-root.flag = {value = "N", type = "i64", min = 0, default = 2048}
+ prompt-cache-root.help = "--serve: checkpoint a prompt's first turn boundary when it is at least N tokens\nlong (default {default}, 0 = never)"
+ prompt-cache-root.doc = {type = "tokens", default = "2048 (`0` = never)", text = "Checkpoint the end of the system prompt when it is at least this long."}
++prompt-cache-share.flag = {value = "N", type = "i64", min = 0, default = 1024}
++prompt-cache-share.help = "--serve: a read also checkpoints a prefix that waiting requests share (at least N\nfresh tokens, default {default}, 0 = off), so they copy its cells from the reading slot\ninstead of reading the prefix each"
++prompt-cache-share.doc = {type = "tokens", default = "1024 (`0` = off)", text = "While a prompt is read, checkpoint a stop of the read that a waiting request's held prompt shares, so the waiter copies those cells and the running state from the reading session instead of reading the shared prefix again. Only checkpoints taken for this share cross sessions; images, gates and grammar reads are left out."}
+ stall-seconds.flag = {value = "N", type = "int", default = 60}
+ stall-seconds.help = "--serve: end the engine when a request's heartbeat stops for N s and restart it,\nrather than leave a stuck kernel holding the GPU (default {default}, 0 = never).  A\nprompt layer reading experts from the SSD can take longer than a decode step"
+ stall-seconds.doc = {type = "seconds", default = "60 (`0` = never)", text = "End the engine when a served request's heartbeat (a token, a prompt chunk, a verify window) stops for this long, so the server starts it again instead of a stuck kernel holding the GPU. Raise it on a pack whose prompt layers read experts from the SSD: such a layer can take longer than a decode step, and at the default it is ended mid-read (#1076)."}
+diff --git a/docs/configuration/basalt_config.schema.json b/docs/configuration/basalt_config.schema.json
+index b407acc4e..65e027b3f 100644
+--- a/docs/configuration/basalt_config.schema.json
++++ b/docs/configuration/basalt_config.schema.json
+@@ -130,6 +130,7 @@
+     "stop-eos": {"type": "boolean", "description": "Stop at an end-of-turn token."},
+     "eos-ids": {"type": ["string", "number"], "description": "The end-of-turn tokens."},
+     "prompt-cache-root": {"type": ["string", "number"], "description": "Checkpoint the end of the system prompt when it is at least this long."},
++    "prompt-cache-share": {"type": ["string", "number"], "description": "While a prompt is read, checkpoint a stop of the read that a waiting request's held prompt shares, so the waiter copies those cells and the running state from the reading session instead of reading the shared prefix again. Only checkpoints taken for this share cross sessions; images, gates and grammar reads are left out."},
+     "stall-seconds": {"type": ["string", "number"], "description": "End the engine when a served request's heartbeat (a token, a prompt chunk, a verify window) stops for this long, so the server starts it again instead of a stuck kernel holding the GPU. Raise it on a pack whose prompt layers read experts from the SSD: such a layer can take longer than a decode step, and at the default it is ended mid-read (#1076)."},
+     "max-new": {"type": ["string", "number"], "description": "Tokens to generate."},
+     "max-context": {"type": ["string", "number"], "description": "Longest context. Every slot reaches it. The KV cache grows with it."},
+diff --git a/docs/configuration/index.md b/docs/configuration/index.md
+index a8b23fdd4..543b23dff 100644
+--- a/docs/configuration/index.md
++++ b/docs/configuration/index.md
+@@ -238,6 +238,7 @@ free memory when measured and `batch_slots_kept_mib` the amount set aside in the
+ | `checkpoint-pool-mib` | entry or engine | MiB | 4096 | Page-locked RAM the checkpoints of every slot share, held from start (never more than the slots can hold). The pool is capped by the host RAM the load leaves; Flash-Next holds one conversation's checkpoints before its RAM copy, so the slots never take RAM from the experts. Past it the least recently used checkpoint leaves. An asked pool below two checkpoints stops the start; one that the RAM cap leaves below two is turned off with a warning, and the start goes on without a pool. |
+ | `prompt-cache-every` | entry or engine | tokens | 16384 (`0` = off) | Flash-Next only. Also checkpoint every N freshly read tokens (RAM only). |
+ | `prompt-cache-root` | entry or engine | tokens | 2048 (`0` = never) | Checkpoint the end of the system prompt when it is at least this long. |
++| `prompt-cache-share` | entry or engine | tokens | 1024 (`0` = off) | While a prompt is read, checkpoint a stop of the read that a waiting request's held prompt shares, so the waiter copies those cells and the running state from the reading session instead of reading the shared prefix again. Only checkpoints taken for this share cross sessions; images, gates and grammar reads are left out. |
+ | `turn-token` | entry or engine | token id | the pack's | The token that opens a chat turn; checkpoints go at the last one. |
+ | `tail-role-token` | entry or engine | token id | -1 (off) | A short trailing turn that opens with this token keeps the checkpoint in front of it. |
+ | `conversation-cache-mib` | entry or engine | MiB | 0 (off) | RAM budget for parked conversations, including the idle slots' own, held page-locked while they stay parked. |
+diff --git a/include/basalt/core/conversation_cache.hpp b/include/basalt/core/conversation_cache.hpp
+index 9a635a4cd..c9056f737 100644
+--- a/include/basalt/core/conversation_cache.hpp
++++ b/include/basalt/core/conversation_cache.hpp
+@@ -261,8 +261,9 @@ struct ConversationImageKey {
+ };
+ 
+ struct ConversationCheckpoint {
+-    /// What took the checkpoint: the end of a prompt, a fixed stride inside a long one, or the end of the system prompt.
+-    enum Source : uint8_t { kTurnEnd = 0, kPeriodic = 1, kRoot = 2 };
++    /// What took the checkpoint: the end of a prompt, a fixed stride inside a long one, the end of the system prompt,
++    /// or a stop of a read that a waiting request shares (kShare: the only source copied across sessions, request_restore.cpp).
++    enum Source : uint8_t { kTurnEnd = 0, kPeriodic = 1, kRoot = 2, kShare = 3 };
+     Source source = kTurnEnd;
+     std::vector<int32_t> ids;
+     std::vector<ConversationImageKey> imgs;
+diff --git a/include/basalt/model/adapter.hpp b/include/basalt/model/adapter.hpp
+index 9c77c297b..8e4992161 100644
+--- a/include/basalt/model/adapter.hpp
++++ b/include/basalt/model/adapter.hpp
+@@ -481,6 +481,10 @@ public:
+     /// The positional state below `positions` copied device to device from `from`, another session of this model whose
+     /// cells below `positions` hold the conversation to continue; copies_cells() says whether the model does.
+     virtual bool copies_cells() const { return false; }
++    /// Whether a share checkpoint's cells (kShare, taken by a read for the waiting requests that share its prefix)
++    /// may be copied from another slot's session: copies_cells() models take them through the ordinary slot search,
++    /// the others name the capability here so the share search runs for them too.
++    virtual bool copies_cells_across() const { return copies_cells(); }
+     /// Check source eligibility without changing either session or issuing device work.
+     virtual bool can_copy_cells_from(const ModelSession&, int64_t) const { return copies_cells(); }
+     virtual Result copy_cells_from(ModelSession& from, int64_t positions) { (void) from; (void) positions; return {Status::NotImplemented, "this model copies no cells"}; }
+diff --git a/include/basalt/model/flag_defaults.hpp b/include/basalt/model/flag_defaults.hpp
+index ffa14cca5..bf0ade9d4 100644
+--- a/include/basalt/model/flag_defaults.hpp
++++ b/include/basalt/model/flag_defaults.hpp
+@@ -12,6 +12,7 @@ inline constexpr double ple_delay_us = 0.0;
+ inline constexpr int64_t kv_resident = 0;
+ inline constexpr int64_t mtp_window = 32768;
+ inline constexpr int64_t prompt_cache_root = 2048;
++inline constexpr int64_t prompt_cache_share = 1024;
+ inline constexpr int stall_seconds = 60;
+ inline constexpr int64_t max_new = 16;
+ inline constexpr int64_t max_context = 8192;
+diff --git a/include/basalt/model/flag_table.inc b/include/basalt/model/flag_table.inc
+index 40654a05c..b04c323cd 100644
+--- a/include/basalt/model/flag_table.inc
++++ b/include/basalt/model/flag_table.inc
+@@ -1,5 +1,5 @@
+ // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
+-// table sha256 cfb2ba51d3c4829857b23df9d6a11f7b74fe841c8a28d5909fd80801a4e3fea4
++// table sha256 ec70722507cf0c677b6bfda4f10cba19788f725249590579187f403683d1dbad
+ // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
+ //
+ // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
+@@ -117,6 +117,7 @@ BASALT_FLAG(profile, "--profile", Switch, false, false, 0x1, 0x0, 0, "", "", "ba
+ BASALT_FLAG(prompt_cache, "--prompt-cache", Int, true, false, 0x0, 0x7ff, 0, "", "", "basalt")
+ BASALT_FLAG(prompt_cache_every, "--prompt-cache-every", I64, false, false, 0x1, 0x7ff, 0, "", "", "basalt")
+ BASALT_FLAG(prompt_cache_root, "--prompt-cache-root", I64, true, false, 0x0, 0x7ff, 0, "", "", "basalt")
++BASALT_FLAG(prompt_cache_share, "--prompt-cache-share", I64, true, false, 0x0, 0x7ff, 0, "", "", "basalt")
+ BASALT_FLAG(ram_reserve_mib, "--ram-reserve-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(relaxed_drafting, "--relaxed-drafting", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(reproducible, "--reproducible", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
+diff --git a/include/basalt/program/options.hpp b/include/basalt/program/options.hpp
+index 37a783c53..c974f1761 100644
+--- a/include/basalt/program/options.hpp
++++ b/include/basalt/program/options.hpp
+@@ -215,6 +215,10 @@ struct CommonOptions {
+     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
+     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
+     int64_t prompt_cache_root = model::flag_default::prompt_cache_root;
++    /// --serve: a read also checkpoints a stop of its own that a waiting request's held prompt shares (at least N
++    /// fresh tokens past the reuse, 0 = off), so the waiter copies those cells and the running state from the reading
++    /// session (a kShare checkpoint, request_restore.cpp) instead of reading the shared prefix again
++    int64_t prompt_cache_share = model::flag_default::prompt_cache_share;
+     /// --serve: the token that opens a chat turn (the pack's own, or --turn-token).  The last one in a prompt is where the chat's
+     /// history ends and the new assistant turn begins, which is the checkpoint the next request can reuse.
+     int64_t turn_token = model::flag_default::turn_token;
+diff --git a/src/models/mistral5/session_internal.hpp b/src/models/mistral5/session_internal.hpp
+index ea48f8bd7..a22de9da8 100644
+--- a/src/models/mistral5/session_internal.hpp
++++ b/src/models/mistral5/session_internal.hpp
+@@ -204,6 +204,11 @@ public:
+     size_t cells_bytes(int64_t positions) const override { return (size_t) positions * (size_t) cs_; }
+     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
+     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
++    // a share checkpoint's cells copied from another slot's session (the prefix-share copy): the cells are one
++    // contiguous range, position p at cells_ + p * cs_, and the running state travels in the checkpoint's bytes
++    bool copies_cells_across() const override { return m_.slots() > 1; }
++    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
++    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
+     int batch_rows() const override { return m_.batch_rows(); }
+ 
+     // session_mtp.cpp
+diff --git a/src/models/mistral5/session_state.cpp b/src/models/mistral5/session_state.cpp
+index 20df91736..da6fb9ae6 100644
+--- a/src/models/mistral5/session_state.cpp
++++ b/src/models/mistral5/session_state.cpp
+@@ -245,4 +245,26 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
+     return {};
+ }
+ 
++// Another session's cells below `positions`, for a share checkpoint (the prefix-share copy): the cells are one range
++// per session, position p at cells_ + p * cs_, and every session of the model runs on its one stream, so the copy
++// lands after the source's writes once that stream is synchronized. Cells below a position never change once
++// written, so a source that has read or decoded past `positions` still holds them; the running state at `positions`
++// travels separately, in the checkpoint's bytes (restore_running_from), not in the cells.
++bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
++    const auto* f = dynamic_cast<const Session*>(&from);
++    return f != nullptr && f != this && &f->m_ == &m_ && f->cs_ == cs_ && positions >= 0 && positions <= f->backed_ &&
++           !f->stale_;
++}
++
++model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
++    if (!can_copy_cells_from(from, positions))
++        return {model::Status::Error, "mistral5: that session holds no cells at that position"};
++    const Session& f = static_cast<const Session&>(from);
++    if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
++    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
++    if (core::device_copy(cells_, f.cells_, (size_t) positions * (size_t) cs_, cudaMemcpyDeviceToDevice) != cudaSuccess)
++        return {model::Status::Error, "mistral5: copying the cells failed"};
++    return {};
++}
++
+ }  // namespace basalt::models::mistral5
+diff --git a/src/program/cli/arguments.cpp b/src/program/cli/arguments.cpp
+index 98c815331..34eb39339 100644
+--- a/src/program/cli/arguments.cpp
++++ b/src/program/cli/arguments.cpp
+@@ -230,6 +230,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
+                                                           : CommonOptions::ConversationParkMode::Auto;
+         break;
+     case Flag::prompt_cache_root: o.prompt_cache_root = v.number; break;
++    case Flag::prompt_cache_share: o.prompt_cache_share = v.number; break;
+     case Flag::stall_seconds: o.stall_seconds = (int) v.number; break;
+     case Flag::turn_token: o.turn_token = v.number; o.turn_token_given = true; break;
+     case Flag::tail_role_token: o.tail_role_token = v.number; break;
+diff --git a/src/program/cli/flag_help.inc b/src/program/cli/flag_help.inc
+index f131dbd69..cad75f1ba 100644
+--- a/src/program/cli/flag_help.inc
++++ b/src/program/cli/flag_help.inc
+@@ -50,6 +50,9 @@
+ "  --eos-ids LIST       the end-of-turn token ids for --stop-eos (default the pack's); implies it\n"
+ "  --prompt-cache-root N  --serve: checkpoint a prompt's first turn boundary when it is at least N tokens\n"
+ "                       long (default 2048, 0 = never)\n"
++"  --prompt-cache-share N  --serve: a read also checkpoints a prefix that waiting requests share (at least N\n"
++"                       fresh tokens, default 1024, 0 = off), so they copy its cells from the reading slot\n"
++"                       instead of reading the prefix each\n"
+ "  --stall-seconds N    --serve: end the engine when a request's heartbeat stops for N s and restart it,\n"
+ "                       rather than leave a stuck kernel holding the GPU (default 60, 0 = never).  A\n"
+ "                       prompt layer reading experts from the SSD can take longer than a decode step\n"
+diff --git a/src/program/serve/prompt_parts.hpp b/src/program/serve/prompt_parts.hpp
+index 4c3162676..9dc742329 100644
+--- a/src/program/serve/prompt_parts.hpp
++++ b/src/program/serve/prompt_parts.hpp
+@@ -184,6 +184,11 @@ void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<
+     // the anchor too: the next user turn resumes from it once the tool calls past it are dropped from the history
+     for (const size_t i : on)
+         if (checks[i].anchor && std::find(keep.begin(), keep.end(), i) == keep.end()) keep.push_back(i);
++    // a share checkpoint stays too: a waiting request copies it from this slot's session (request_restore.cpp), and
++    // dropping it at the admission would break the chain of shares past the first hop
++    for (const size_t i : on)
++        if (checks[i].source == Checkpoint::kShare && std::find(keep.begin(), keep.end(), i) == keep.end())
++            keep.push_back(i);
+     std::sort(keep.begin(), keep.end(), [&](size_t a, size_t b) { return checks[a].ids.size() < checks[b].ids.size(); });
+     for (const size_t i : keep) out.push_back(std::move(checks[i]));
+     std::sort(keep.begin(), keep.end());
+@@ -271,6 +276,29 @@ const Checkpoint* chain_start(const std::vector<Checkpoint>& checks, int64_t flo
+     return best;
+ }
+ 
++/// The longest share checkpoint (kShare: taken by a read for the waiting requests that share its prefix) of a chain
++/// past `floor` tokens that begins the prompt; null when none. Only kShare checkpoints are copied across sessions,
++/// so an ordinary root or turn end stays local to its session.
++template <class Checkpoint, class Starts>
++const Checkpoint* share_chain_start(const std::vector<Checkpoint>& checks, int64_t floor, Starts starts) {
++    const Checkpoint* best = nullptr;
++    for (const Checkpoint& c : checks)
++        if (c.source == Checkpoint::kShare && (int64_t) c.ids.size() > floor && starts(c.ids, c.imgs)) {
++            best = &c;
++            floor = (int64_t) c.ids.size();
++        }
++    return best;
++}
++
++/// Whether a read that stopped at `at` (having reused `from` tokens, its prompt's last token at `cap`) saves a share
++/// checkpoint there: the stop is at least `min_shared` fresh tokens past the reuse, a waiting prompt shares the
++/// prompt up to at least `at` (`shared` tokens), the stop is not past the last token, and no share checkpoint was
++/// saved at this stop or a later one yet (`last`).
++inline bool share_checkpoint_due(int64_t at, int64_t from, int64_t shared, int64_t cap, int64_t min_shared,
++                                 int64_t last) {
++    return min_shared > 0 && at > from && at - from >= min_shared && at <= cap && shared >= at && at > last;
++}
++
+ /// `best`, or the longest checkpoint of `checks` past it and `floor` as slot `slot`'s, with `checks` as its chain (the
+ /// solo chain is slot 0's conversation, kept apart from slot 0's own chain).
+ template <class Checkpoint, class Eligible>
+diff --git a/src/program/serve/request_restore.cpp b/src/program/serve/request_restore.cpp
+index 693d9e664..0519c8445 100644
+--- a/src/program/serve/request_restore.cpp
++++ b/src/program/serve/request_restore.cpp
+@@ -211,6 +211,33 @@ Flow Request::restore() {
+         if (in_slot && runtime_.slot0_solo() && solo_book.cvec == want_cvec)
+             from = chain_or_slot(from, 0, solo_book.checks, resume, eligible);
+     }
++    // A share checkpoint: a request being read saved a stop of its read that waiting prompts share (read_to's share
++    // hook), so those waiters copy its cells and running state from the session that read them instead of reading
++    // the shared prefix each. Only kShare checkpoints cross sessions this way - an ordinary root or turn end stays
++    // local to its session, as without this feature - and the copy is the existing slot-copy path below, whose
++    // refusal falls back to reading the prompt. Each source answers for its own control vector, as slot_start does.
++    if (runtime_.o.prompt_cache > 0 && runtime_.o.prompt_cache_share > 0 && runtime_.prefix_share_copy() &&
++        ppl == nullptr && !geni && runtime_.req_imgs.empty()) {
++        int64_t floor = std::max(resume, from.tokens);
++        const auto offer = [&](int slot, const std::vector<ConvCheckpoint>& chain, bool cvec_ok) {
++            if (slot == own_slot || !cvec_ok) return;
++            const ConvCheckpoint* c = share_chain_start(chain, floor, [&](const std::vector<int32_t>& ids,
++                                                                          const std::vector<ImgKey>& imgs) {
++                // past what this request can already reuse by the share minimum, not just past it
++                return (int64_t) ids.size() - floor >= runtime_.o.prompt_cache_share && starts_with(ids, imgs) &&
++                       runtime_.slot_copy_possible(slot, (int64_t) ids.size());
++            });
++            if (c != nullptr) {
++                from = {slot, (int64_t) c->ids.size(), c, &chain};
++                floor = from.tokens;
++            }
++        };
++        if (in_slot && runtime_.slot0_solo())
++            offer(0, solo_book.checks, solo_book.cvec == want_cvec);
++        for (int b = 0; b < (int) runtime_.bs.size(); ++b)
++            if (!runtime_.slot0_solo() || b != 0)   // slot 0's chain is the solo chain, offered above or searched already
++                offer(b, runtime_.bs[(size_t) b].checks, runtime_.bs[(size_t) b].cvec == want_cvec);
++    }
+     // Do not replace a better local or tiered match. Retain the original checkpoint and root on the new branch.
+     slot_source = from.slot;
+     slot_tokens = from.tokens;
+diff --git a/src/program/serve/runtime.cpp b/src/program/serve/runtime.cpp
+index cdeab2375..b585d83b6 100644
+--- a/src/program/serve/runtime.cpp
++++ b/src/program/serve/runtime.cpp
+@@ -446,7 +446,9 @@ void Runtime::ckd_finish() {
+ 
+ bool Runtime::touch_check(int64_t to, ConvCheckpoint::Source source) {
+     for (ConvCheckpoint& c : checks)
+-        if ((int64_t) c.ids.size() == to) {   // a turn end or the root outranks a stride that landed on it
++        // a share checkpoint never stands in for a part's own checkpoint (and is never relabeled): the part's capture
++        // below takes its own, and the waiter's copy looks for the kShare mark
++        if ((int64_t) c.ids.size() == to && c.source != ConvCheckpoint::kShare) {   // a turn end or the root outranks a stride that landed on it
+             c.used = ++check_clock;
+             if (source > c.source) c.source = source;
+             return true;
+diff --git a/src/program/serve/session_request_read.cpp b/src/program/serve/session_request_read.cpp
+index 1895c4af5..a7f708b50 100644
+--- a/src/program/serve/session_request_read.cpp
++++ b/src/program/serve/session_request_read.cpp
+@@ -1,6 +1,7 @@
+ // src/program/serve/session_request_read.cpp - a session server request's prompt: its room at admission, its images, and
+ // the read of its windows.
+ #include "session_runtime.hpp"
++#include "prefix_anchor.hpp"
+ #include "prompt_window.hpp"
+ 
+ namespace basalt::program::serve {
+@@ -190,6 +191,33 @@ Flow SessionRequest::prepare_image() {
+     return Flow::proceed;
+ }
+ 
++// At a part's end: when a waiting request's held prompt shares this prompt up to at least here, save a share
++// checkpoint (kShare) at the stop, so the waiter copies these cells and the running state from this session
++// (request_restore.cpp) instead of reading the shared prefix again. Only stops the read makes anyway are used - a
++// part's end, where the part's own checkpoint already ends the prompt path - so the read's own chunks are never cut
++// and this session's cells stay the ones an unshared read would give. Images, quality gates and grammar reads are
++// left out, and so is a model that copies no cells across sessions.
++void SessionRequest::share_checkpoint_here() {
++    if (runtime_.o.prompt_cache_share <= 0 || runtime_.o.prompt_cache <= 0 || ppl != nullptr || geni ||
++        !runtime_.req_imgs.empty() || !rt_.prefix_share_copy() || at > n - 1)
++        return;
++    int64_t shared = 0;
++    {
++        std::lock_guard<std::mutex> lock(runtime_.gent_mu);
++        for (const auto& entry : runtime_.prompts) {
++            if (entry.first == held_handle || entry.second.media) continue;
++            shared = std::max(shared, std::min(shared_start(ids32.data(), n, entry.second.ids.data(),
++                                                            (int64_t) entry.second.ids.size()), n - 1));
++        }
++    }
++    if (!share_checkpoint_due(at, read_from, shared, n - 1, runtime_.o.prompt_cache_share, share_ck_at_)) return;
++    if (rt_.share_checkpoint_at(at, ids)) {
++        share_ck_at_ = at;
++        basalt::log::info("basalt serve", "a waiting request shares the prompt to %lld tokens: checkpointed for the copy",
++                          (long long) at);
++    }
++}
++
+ // Positions at..to: text through the model's prompt path, or a short part before the last token as decode windows,
+ // pictures as rows, then the checkpoint of a turn or root part.
+ Flow SessionRequest::read_to(int64_t to) {
+@@ -486,6 +514,9 @@ Flow SessionRequest::read_to(int64_t to) {
+         // The full projected block has landed. Keep the image and its state together.
+         if (image && at < to && can_yield && n - 1 - at > kWindowReadMax && yield_requested()) return park_prompt(0);
+     }
++    // A part's end is a stop the read makes anyway, and the part's own checkpoint already ends the prompt path there:
++    // saving a share checkpoint here costs no new stop and leaves the read's own chunks as they are.
++    if (at == to && at > read_from) share_checkpoint_here();
+     mark_first_phase(FirstTokenTiming::Other);
+     if (ck_to >= 0 && !rt_.checkpoint_at(ck_to, ck_to == root_at ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd, ids)) {
+         std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
+diff --git a/src/program/serve/session_runtime.hpp b/src/program/serve/session_runtime.hpp
+index c12ef8e5e..a30c6fd67 100644
+--- a/src/program/serve/session_runtime.hpp
++++ b/src/program/serve/session_runtime.hpp
+@@ -146,12 +146,17 @@ public:
+     bool slots_share_cells() const override { return false; }
+     int64_t idle_copy_limit() const override { return sessions_[0]->idle_copy_limit(); }
+     bool slots_copy_checkpoints() const override { return sessions_[0]->copies_cells(); }
++    bool prefix_share_copy() const override { return sessions_[0]->copies_cells_across(); }
+     bool slot_copy_possible(int b, int64_t positions) override {
+         return !bs[(size_t) b].swapped && session().can_copy_cells_from(*sessions_[(size_t) b], positions);
+     }
+     int64_t slot_context(int) const override { return o.max_context; }
+     bool slot0_solo() const override { return o.batch > 0; }
+     bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt);
++    /// A share checkpoint at `to` (kShare): the running state a waiting request copies from this session. Unlike
++    /// checkpoint_at it never stands in for a part's own checkpoint nor reuses one (touch_check skips kShare), so the
++    /// part's root or turn end is still captured with its own source at the same position.
++    bool share_checkpoint_at(int64_t to, const std::vector<int64_t>& prompt);
+     basalt::model::Result save_running_now(basalt::core::CheckpointBytes& to, int64_t pos);
+     bool running_state_fits(int64_t pos, size_t saved);
+     // session_pool.cpp
+@@ -377,6 +382,10 @@ private:
+     Flow set_sampling() override;
+     Flow read_to(int64_t to) override;
+     Flow read_windows(int64_t to, int fw);
++    /// At a stop of the read: save a share checkpoint there when a waiting request's held prompt shares the prefix
++    /// this far (session_request_read.cpp).
++    void share_checkpoint_here();
++    int64_t share_ck_at_ = -1;   ///< the last stop this read saved a share checkpoint at
+     basalt::model::Result read_beside(basalt::model::PrefillRequest& pr, bool& failed);
+     bool yield_admission();
+     Flow slot_bind() override { rt_.set_active(slot_b); return Flow::proceed; }
+diff --git a/src/program/serve/session_write.cpp b/src/program/serve/session_write.cpp
+index 7820c4b51..a9f15cfdb 100644
+--- a/src/program/serve/session_write.cpp
++++ b/src/program/serve/session_write.cpp
+@@ -490,6 +490,29 @@ bool SessionRuntime::checkpoint_at(int64_t to, ConvCheckpoint::Source source, co
+     return true;
+ }
+ 
++/// A share checkpoint at `to`: the running state a waiting request copies from this session (kShare), kept in the
++/// chain like any checkpoint. A kShare checkpoint already at `to` is stamped again instead of duplicated; a part's
++/// own checkpoint at `to` (root, turn end) is left alone - touch_check skips kShare, so both captures coexist.
++bool SessionRuntime::share_checkpoint_at(int64_t to, const std::vector<int64_t>& prompt) {
++    if (o.prompt_cache <= 0 || o.prompt_cache_share <= 0 || to < 1 || session().running_bytes() == 0) return true;
++    ckd_finish();   // the save before this one lands first; one that failed has left the chain
++    for (ConvCheckpoint& c : checks)
++        if ((int64_t) c.ids.size() == to && c.source == ConvCheckpoint::kShare) {
++            c.used = ++check_clock;
++            return true;
++        }
++    const std::vector<int32_t> ids(prompt.begin(), prompt.begin() + to);
++    ConvCheckpoint c;
++    if (!capture_check(session(), to, ConvCheckpoint::kShare, ids.data(), imgs_below(req_imgs, to), c)) {
++        if (!state_refused) return false;
++        note_state_refused("a share checkpoint", err);
++        err.clear();
++        return true;
++    }
++    keep_check(std::move(c));
++    return true;
++}
++
+ /// The running state as it is now, into `to`: when this returns it has landed.
+ basalt::model::Result SessionRuntime::save_running_now(basalt::core::CheckpointBytes& to, int64_t pos) {
+     basalt::core::RunningState rs;
+diff --git a/src/program/serve/state.hpp b/src/program/serve/state.hpp
+index b1823edd5..a583e01a7 100644
+--- a/src/program/serve/state.hpp
++++ b/src/program/serve/state.hpp
+@@ -218,6 +218,10 @@ public:
+     virtual bool slots_share_cells() const { return true; }   // one slot's positional state can be copied to another
+     /// Another slot's checkpoint (a decoding slot's too) can be copied into the request's slot: copy_from_slot with `at`.
+     virtual bool slots_copy_checkpoints() const { return slots_share_cells(); }
++    /// A share checkpoint (kShare, taken by a read for the waiting requests that share its prefix) can be copied into
++    /// the request's session from the session that read it: the model copies cells across sessions, and the restore
++    /// searches the other sessions' chains for kShare checkpoints (request_restore.cpp).
++    virtual bool prefix_share_copy() const { return false; }
+     virtual int64_t idle_copy_limit() const { return 0; }
+     virtual bool slot_copy_possible(int, int64_t) { return true; }
+     virtual bool slot0_solo() const = 0;   // slot 0 of the batch windows is the solo session
+diff --git a/tests/program/program_header_suite_main.cpp b/tests/program/program_header_suite_main.cpp
+index 7617c0a05..5bad69b97 100644
+--- a/tests/program/program_header_suite_main.cpp
++++ b/tests/program/program_header_suite_main.cpp
+@@ -5,6 +5,7 @@ int run_conv_cache_test();
+ int run_prefix_anchor_test();
+ int run_park_mount_test();
+ int run_prompt_parts_test();
++int run_share_prefix_test();
+ int run_batch_plan_test();
+ int run_park_route_test();
+ 
+@@ -15,6 +16,7 @@ int main(int argc, char** argv) {
+         {"prefix_anchor", run_prefix_anchor_test},
+         {"park_mount", run_park_mount_test},
+         {"prompt_parts", run_prompt_parts_test},
++        {"share_prefix", run_share_prefix_test},
+         {"batch_plan", run_batch_plan_test},
+         {"park_route", run_park_route_test},
+     }, argc, argv);
+diff --git a/tests/program/share_prefix_test.cpp b/tests/program/share_prefix_test.cpp
+new file mode 100644
+index 000000000..b57233303
+--- /dev/null
++++ b/tests/program/share_prefix_test.cpp
+@@ -0,0 +1,100 @@
++// tests/program/share_prefix_test.cpp - the prefix-share checkpoint: when a read saves one, which checkpoints of a
++// chain a waiting request may copy, and that a slot's admission keeps them (header-only, CPU).
++#include "program/serve/prompt_parts.hpp"
++
++#include "basalt/core/conversation_cache.hpp"
++
++#include <cstdint>
++#include <cstdio>
++#include <vector>
++
++using basalt::core::ConversationCheckpoint;
++using basalt::core::ConversationImageKey;
++using basalt::program::serve::select_slot_checkpoints;
++using basalt::program::serve::share_chain_start;
++using basalt::program::serve::share_checkpoint_due;
++
++namespace {
++int failures = 0;
++void check(bool ok, const char* what) {
++    std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
++    if (!ok) ++failures;
++}
++
++ConversationCheckpoint ck(int64_t n, ConversationCheckpoint::Source source) {
++    ConversationCheckpoint c;
++    c.source = source;
++    c.ids.assign((size_t) n, 1);
++    return c;
++}
++}  // namespace
++
++int run_share_prefix_test() {
++    // when a stop of the read saves a share checkpoint
++    {
++        check(share_checkpoint_due(2048, 0, 5400, 5399, 1024, -1),
++              "a stop 2048 fresh tokens in, shared to 5400, saves");
++        check(!share_checkpoint_due(2048, 0, 2047, 5399, 1024, -1),
++              "a stop past the shared prefix saves nothing");
++        check(!share_checkpoint_due(1000, 0, 5400, 5399, 1024, -1),
++              "a stop under the minimum fresh share saves nothing");
++        check(!share_checkpoint_due(2048, 0, 5400, 5399, 0, -1), "the off switch saves nothing");
++        check(!share_checkpoint_due(2048, 1500, 5400, 5399, 1024, -1),
++              "a stop under the minimum past the reuse saves nothing");
++        check(share_checkpoint_due(2048, 1000, 5400, 5399, 1024, -1),
++              "the minimum is measured past the reuse");
++        check(!share_checkpoint_due(5400, 0, 5400, 5399, 1024, -1),
++              "a stop past the prompt's last token saves nothing");
++        check(share_checkpoint_due(5399, 0, 5400, 5399, 1024, -1), "the last token itself can be the cap");
++        check(!share_checkpoint_due(2048, 0, 5400, 5399, 1024, 2048), "a stop already saved is not saved again");
++        check(share_checkpoint_due(4096, 0, 5400, 5399, 1024, 2048), "a later stop saves again");
++    }
++    // which checkpoints of a chain a waiting request may copy
++    {
++        std::vector<ConversationCheckpoint> chain;
++        chain.push_back(ck(100, ConversationCheckpoint::kRoot));
++        chain.push_back(ck(2048, ConversationCheckpoint::kShare));
++        chain.push_back(ck(4096, ConversationCheckpoint::kTurnEnd));
++        chain.push_back(ck(5000, ConversationCheckpoint::kShare));
++        const auto starts = [](const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>&) {
++            return !ids.empty() && ids[0] == 1;
++        };
++        const ConversationCheckpoint* c = share_chain_start(chain, 0, starts);
++        check(c != nullptr && (int64_t) c->ids.size() == 5000, "the longest share checkpoint wins");
++        check(share_chain_start(chain, 5000, starts) == nullptr, "nothing past the floor");
++        c = share_chain_start(chain, 2048, starts);
++        check(c != nullptr && (int64_t) c->ids.size() == 5000, "the floor keeps the longer one");
++        c = share_chain_start(chain, 4096, starts);
++        check(c != nullptr && (int64_t) c->ids.size() == 5000, "a turn end in between is skipped, not a barrier");
++        const auto no_match = [](const std::vector<int32_t>&, const std::vector<ConversationImageKey>&) {
++            return false;
++        };
++        check(share_chain_start(chain, 0, no_match) == nullptr, "a chain that does not start the prompt gives nothing");
++        std::vector<ConversationCheckpoint> plain;
++        plain.push_back(ck(100, ConversationCheckpoint::kRoot));
++        plain.push_back(ck(4096, ConversationCheckpoint::kTurnEnd));
++        check(share_chain_start(plain, 0, starts) == nullptr, "root and turn ends stay local to their session");
++    }
++    // a slot's admission keeps its share checkpoints
++    {
++        std::vector<ConversationCheckpoint> checks;
++        checks.push_back(ck(100, ConversationCheckpoint::kRoot));
++        checks.push_back(ck(2048, ConversationCheckpoint::kShare));
++        checks.push_back(ck(4096, ConversationCheckpoint::kShare));
++        checks.push_back(ck(5000, ConversationCheckpoint::kTurnEnd));
++        std::vector<int32_t> live(5000, 1);
++        std::vector<ConversationCheckpoint> out;
++        select_slot_checkpoints(checks, live,
++                                [](const int32_t* a, size_t n, const int32_t* b) {
++                                    return basalt::core::conversation_ids_equal(a, n, b);
++                                },
++                                out);
++        check(out.size() == 4, "the slot keeps its root, turn end and both share checkpoints");
++        check(checks.empty(), "the kept checkpoints move out of the chain");
++        bool share_kept = false;
++        for (const ConversationCheckpoint& c : out)
++            share_kept = share_kept || c.source == ConversationCheckpoint::kShare;
++        check(share_kept, "a share checkpoint survives the admission");
++    }
++    return failures == 0 ? 0 : 1;
++}
+-- 
+2.56.0.windows.4
+

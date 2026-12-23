@@ -1,0 +1,266 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 02:31:20 +0100
+Subject: [PATCH] serve: a shared start read before the others arrived is
+ copied too
+
+The first request of a group can finish its part before the other prompts are held, so it leaves no share checkpoint and the second request read the same prefix again. The search now accepts the read's own part ends (root, turn end) as well, slot 0's chain included: an agent that joins while others write copies their system prompt.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ data/flags.toml                              |  2 +-
+ docs/configuration/basalt_config.schema.json |  2 +-
+ docs/configuration/index.md                  |  2 +-
+ include/basalt/core/conversation_cache.hpp   |  3 +-
+ include/basalt/model/flag_table.inc          |  2 +-
+ src/program/serve/prompt_parts.hpp           | 22 ++++++++---
+ src/program/serve/request_restore.cpp        | 18 ++++++---
+ src/program/serve/state.hpp                  |  3 +-
+ tests/program/prompt_parts_test.cpp          |  2 +
+ tests/program/share_prefix_test.cpp          | 39 ++++++++++++++++----
+ 10 files changed, 70 insertions(+), 25 deletions(-)
+
+diff --git a/data/flags.toml b/data/flags.toml
+index dcf68b412..d697c486e 100644
+--- a/data/flags.toml
++++ b/data/flags.toml
+@@ -103,7 +103,7 @@ prompt-cache-root.help = "--serve: checkpoint a prompt's first turn boundary whe
+ prompt-cache-root.doc = {type = "tokens", default = "2048 (`0` = never)", text = "Checkpoint the end of the system prompt when it is at least this long."}
+ prompt-cache-share.flag = {value = "N", type = "i64", min = 0, default = 1024}
+ prompt-cache-share.help = "--serve: a read also checkpoints a prefix that waiting requests share (at least N\nfresh tokens, default {default}, 0 = off), so they copy its cells from the reading slot\ninstead of reading the prefix each"
+-prompt-cache-share.doc = {type = "tokens", default = "1024 (`0` = off)", text = "While a prompt is read, checkpoint a stop of the read that a waiting request's held prompt shares, so the waiter copies those cells and the running state from the reading session instead of reading the shared prefix again. Only checkpoints taken for this share cross sessions; images, gates and grammar reads are left out."}
++prompt-cache-share.doc = {type = "tokens", default = "1024 (`0` = off)", text = "While a prompt is read, checkpoint a stop of the read that a waiting request's held prompt shares, so the waiter copies those cells and the running state from the reading session instead of reading the shared prefix again. The read's own part ends (root, turn end) cross too when it took no share checkpoint; images, gates and grammar reads are left out."}
+ stall-seconds.flag = {value = "N", type = "int", default = 60}
+ stall-seconds.help = "--serve: end the engine when a request's heartbeat stops for N s and restart it,\nrather than leave a stuck kernel holding the GPU (default {default}, 0 = never).  A\nprompt layer reading experts from the SSD can take longer than a decode step"
+ stall-seconds.doc = {type = "seconds", default = "60 (`0` = never)", text = "End the engine when a served request's heartbeat (a token, a prompt chunk, a verify window) stops for this long, so the server starts it again instead of a stuck kernel holding the GPU. Raise it on a pack whose prompt layers read experts from the SSD: such a layer can take longer than a decode step, and at the default it is ended mid-read (#1076)."}
+diff --git a/docs/configuration/basalt_config.schema.json b/docs/configuration/basalt_config.schema.json
+index 65e027b3f..c4b96344f 100644
+--- a/docs/configuration/basalt_config.schema.json
++++ b/docs/configuration/basalt_config.schema.json
+@@ -130,7 +130,7 @@
+     "stop-eos": {"type": "boolean", "description": "Stop at an end-of-turn token."},
+     "eos-ids": {"type": ["string", "number"], "description": "The end-of-turn tokens."},
+     "prompt-cache-root": {"type": ["string", "number"], "description": "Checkpoint the end of the system prompt when it is at least this long."},
+-    "prompt-cache-share": {"type": ["string", "number"], "description": "While a prompt is read, checkpoint a stop of the read that a waiting request's held prompt shares, so the waiter copies those cells and the running state from the reading session instead of reading the shared prefix again. Only checkpoints taken for this share cross sessions; images, gates and grammar reads are left out."},
++    "prompt-cache-share": {"type": ["string", "number"], "description": "While a prompt is read, checkpoint a stop of the read that a waiting request's held prompt shares, so the waiter copies those cells and the running state from the reading session instead of reading the shared prefix again. The read's own part ends (root, turn end) cross too when it took no share checkpoint; images, gates and grammar reads are left out."},
+     "stall-seconds": {"type": ["string", "number"], "description": "End the engine when a served request's heartbeat (a token, a prompt chunk, a verify window) stops for this long, so the server starts it again instead of a stuck kernel holding the GPU. Raise it on a pack whose prompt layers read experts from the SSD: such a layer can take longer than a decode step, and at the default it is ended mid-read (#1076)."},
+     "max-new": {"type": ["string", "number"], "description": "Tokens to generate."},
+     "max-context": {"type": ["string", "number"], "description": "Longest context. Every slot reaches it. The KV cache grows with it."},
+diff --git a/docs/configuration/index.md b/docs/configuration/index.md
+index 543b23dff..cb4faa6dd 100644
+--- a/docs/configuration/index.md
++++ b/docs/configuration/index.md
+@@ -238,7 +238,7 @@ free memory when measured and `batch_slots_kept_mib` the amount set aside in the
+ | `checkpoint-pool-mib` | entry or engine | MiB | 4096 | Page-locked RAM the checkpoints of every slot share, held from start (never more than the slots can hold). The pool is capped by the host RAM the load leaves; Flash-Next holds one conversation's checkpoints before its RAM copy, so the slots never take RAM from the experts. Past it the least recently used checkpoint leaves. An asked pool below two checkpoints stops the start; one that the RAM cap leaves below two is turned off with a warning, and the start goes on without a pool. |
+ | `prompt-cache-every` | entry or engine | tokens | 16384 (`0` = off) | Flash-Next only. Also checkpoint every N freshly read tokens (RAM only). |
+ | `prompt-cache-root` | entry or engine | tokens | 2048 (`0` = never) | Checkpoint the end of the system prompt when it is at least this long. |
+-| `prompt-cache-share` | entry or engine | tokens | 1024 (`0` = off) | While a prompt is read, checkpoint a stop of the read that a waiting request's held prompt shares, so the waiter copies those cells and the running state from the reading session instead of reading the shared prefix again. Only checkpoints taken for this share cross sessions; images, gates and grammar reads are left out. |
++| `prompt-cache-share` | entry or engine | tokens | 1024 (`0` = off) | While a prompt is read, checkpoint a stop of the read that a waiting request's held prompt shares, so the waiter copies those cells and the running state from the reading session instead of reading the shared prefix again. The read's own part ends (root, turn end) cross too when it took no share checkpoint; images, gates and grammar reads are left out. |
+ | `turn-token` | entry or engine | token id | the pack's | The token that opens a chat turn; checkpoints go at the last one. |
+ | `tail-role-token` | entry or engine | token id | -1 (off) | A short trailing turn that opens with this token keeps the checkpoint in front of it. |
+ | `conversation-cache-mib` | entry or engine | MiB | 0 (off) | RAM budget for parked conversations, including the idle slots' own, held page-locked while they stay parked. |
+diff --git a/include/basalt/core/conversation_cache.hpp b/include/basalt/core/conversation_cache.hpp
+index c9056f737..14c42521b 100644
+--- a/include/basalt/core/conversation_cache.hpp
++++ b/include/basalt/core/conversation_cache.hpp
+@@ -262,7 +262,8 @@ struct ConversationImageKey {
+ 
+ struct ConversationCheckpoint {
+     /// What took the checkpoint: the end of a prompt, a fixed stride inside a long one, the end of the system prompt,
+-    /// or a stop of a read that a waiting request shares (kShare: the only source copied across sessions, request_restore.cpp).
++    /// or a stop of a read that a waiting request shares (kShare). The sources copied across sessions in the share
++    /// search are kShare and the read's own part ends (kRoot, kTurnEnd), share_source_crosses (request_restore.cpp).
+     enum Source : uint8_t { kTurnEnd = 0, kPeriodic = 1, kRoot = 2, kShare = 3 };
+     Source source = kTurnEnd;
+     std::vector<int32_t> ids;
+diff --git a/include/basalt/model/flag_table.inc b/include/basalt/model/flag_table.inc
+index b04c323cd..777bbb12c 100644
+--- a/include/basalt/model/flag_table.inc
++++ b/include/basalt/model/flag_table.inc
+@@ -1,5 +1,5 @@
+ // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
+-// table sha256 ec70722507cf0c677b6bfda4f10cba19788f725249590579187f403683d1dbad
++// table sha256 22e6998e5368c20c39fe8bf6f32c6a34bb0c20691c9668622a29ec23c970c308
+ // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
+ //
+ // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
+diff --git a/src/program/serve/prompt_parts.hpp b/src/program/serve/prompt_parts.hpp
+index 9dc742329..357fee455 100644
+--- a/src/program/serve/prompt_parts.hpp
++++ b/src/program/serve/prompt_parts.hpp
+@@ -276,14 +276,24 @@ const Checkpoint* chain_start(const std::vector<Checkpoint>& checks, int64_t flo
+     return best;
+ }
+ 
+-/// The longest share checkpoint (kShare: taken by a read for the waiting requests that share its prefix) of a chain
+-/// past `floor` tokens that begins the prompt; null when none. Only kShare checkpoints are copied across sessions,
+-/// so an ordinary root or turn end stays local to its session.
+-template <class Checkpoint, class Starts>
+-const Checkpoint* share_chain_start(const std::vector<Checkpoint>& checks, int64_t floor, Starts starts) {
++/// Whether a checkpoint's source crosses sessions in the share search (request_restore.cpp): a share checkpoint
++/// (kShare, taken by a read for the waiting requests that share its prefix) and the read's own part ends (kRoot,
++/// kTurnEnd). A read that saved no share checkpoint - no waiting prompt was held at its part ends yet - still left
++/// these, and for a model whose only cross-session copy is that search they are as good a source: the cells below
++/// a checkpoint never change and its running state travels in the checkpoint's bytes. A periodic stride stays
++/// local to its session.
++template <class Checkpoint>
++bool share_source_crosses(const Checkpoint& c) {
++    return c.source == Checkpoint::kShare || c.source == Checkpoint::kRoot || c.source == Checkpoint::kTurnEnd;
++}
++
++/// The longest checkpoint of a chain past `floor` tokens that begins the prompt and whose source `takes` accepts;
++/// null when none.
++template <class Checkpoint, class Starts, class Takes>
++const Checkpoint* share_chain_start(const std::vector<Checkpoint>& checks, int64_t floor, Starts starts, Takes takes) {
+     const Checkpoint* best = nullptr;
+     for (const Checkpoint& c : checks)
+-        if (c.source == Checkpoint::kShare && (int64_t) c.ids.size() > floor && starts(c.ids, c.imgs)) {
++        if (takes(c) && (int64_t) c.ids.size() > floor && starts(c.ids, c.imgs)) {
+             best = &c;
+             floor = (int64_t) c.ids.size();
+         }
+diff --git a/src/program/serve/request_restore.cpp b/src/program/serve/request_restore.cpp
+index 0519c8445..52ff2ea5b 100644
+--- a/src/program/serve/request_restore.cpp
++++ b/src/program/serve/request_restore.cpp
+@@ -213,9 +213,12 @@ Flow Request::restore() {
+     }
+     // A share checkpoint: a request being read saved a stop of its read that waiting prompts share (read_to's share
+     // hook), so those waiters copy its cells and running state from the session that read them instead of reading
+-    // the shared prefix each. Only kShare checkpoints cross sessions this way - an ordinary root or turn end stays
+-    // local to its session, as without this feature - and the copy is the existing slot-copy path below, whose
+-    // refusal falls back to reading the prompt. Each source answers for its own control vector, as slot_start does.
++    // the shared prefix each. The read's own part ends (root, turn end) cross here too: a read that saved no share
++    // checkpoint - no waiting prompt was held at its part ends yet, the prompts registering on the input thread as
++    // the server sends them, which can trail the first admission - still left these, and for a model whose only
++    // cross-session copy is this search (copies_cells_across without copies_cells: the ordinary slot search above
++    // is off) they are as good a source. The copy is the existing slot-copy path below, whose refusal falls back to
++    // reading the prompt. Each source answers for its own control vector, as slot_start does.
+     if (runtime_.o.prompt_cache > 0 && runtime_.o.prompt_cache_share > 0 && runtime_.prefix_share_copy() &&
+         ppl == nullptr && !geni && runtime_.req_imgs.empty()) {
+         int64_t floor = std::max(resume, from.tokens);
+@@ -226,7 +229,7 @@ Flow Request::restore() {
+                 // past what this request can already reuse by the share minimum, not just past it
+                 return (int64_t) ids.size() - floor >= runtime_.o.prompt_cache_share && starts_with(ids, imgs) &&
+                        runtime_.slot_copy_possible(slot, (int64_t) ids.size());
+-            });
++            }, share_source_crosses<ConvCheckpoint>);
+             if (c != nullptr) {
+                 from = {slot, (int64_t) c->ids.size(), c, &chain};
+                 floor = from.tokens;
+@@ -235,8 +238,11 @@ Flow Request::restore() {
+         if (in_slot && runtime_.slot0_solo())
+             offer(0, solo_book.checks, solo_book.cvec == want_cvec);
+         for (int b = 0; b < (int) runtime_.bs.size(); ++b)
+-            if (!runtime_.slot0_solo() || b != 0)   // slot 0's chain is the solo chain, offered above or searched already
+-                offer(b, runtime_.bs[(size_t) b].checks, runtime_.bs[(size_t) b].cvec == want_cvec);
++            // slot 0's own chain too: a slot-0 admission moved its kept checkpoints (the root, the longest, a share)
++            // into bs[0].checks (select_slot_checkpoints at BADM) while the solo book above keeps the rest, so the
++            // two chains part exactly while slot 0 runs; idle, they mirror the solo conversation and the longest
++            // match absorbs the duplicate
++            offer(b, runtime_.bs[(size_t) b].checks, runtime_.bs[(size_t) b].cvec == want_cvec);
+     }
+     // Do not replace a better local or tiered match. Retain the original checkpoint and root on the new branch.
+     slot_source = from.slot;
+diff --git a/src/program/serve/state.hpp b/src/program/serve/state.hpp
+index a583e01a7..89106ed62 100644
+--- a/src/program/serve/state.hpp
++++ b/src/program/serve/state.hpp
+@@ -220,7 +220,8 @@ public:
+     virtual bool slots_copy_checkpoints() const { return slots_share_cells(); }
+     /// A share checkpoint (kShare, taken by a read for the waiting requests that share its prefix) can be copied into
+     /// the request's session from the session that read it: the model copies cells across sessions, and the restore
+-    /// searches the other sessions' chains for kShare checkpoints (request_restore.cpp).
++    /// searches the other sessions' chains for the sources that cross (share_source_crosses: kShare and the read's
++    /// own part ends, request_restore.cpp).
+     virtual bool prefix_share_copy() const { return false; }
+     virtual int64_t idle_copy_limit() const { return 0; }
+     virtual bool slot_copy_possible(int, int64_t) { return true; }
+diff --git a/tests/program/prompt_parts_test.cpp b/tests/program/prompt_parts_test.cpp
+index 368d8858f..22ab00ea8 100644
+--- a/tests/program/prompt_parts_test.cpp
++++ b/tests/program/prompt_parts_test.cpp
+@@ -191,6 +191,7 @@ int run_prompt_parts_test() {
+         std::vector<int32_t> ids;
+         std::vector<int32_t> imgs;
+         bool anchor = false;
++        enum Source { kTurnEnd, kShare } source = kTurnEnd;
+     };
+     auto eq = [](const int32_t* a, size_t n_ids, const int32_t* b) {
+         return std::equal(a, a + n_ids, b);
+@@ -345,6 +346,7 @@ int run_prompt_parts_test() {
+             std::vector<int32_t> imgs;
+             uint64_t used;
+             bool anchor = false;
++            enum Source { kTurnEnd, kShare } source = kTurnEnd;
+         };
+         std::vector<StampedCk> chain, slot;
+         uint64_t clock = 0;
+diff --git a/tests/program/share_prefix_test.cpp b/tests/program/share_prefix_test.cpp
+index b57233303..9d56f564f 100644
+--- a/tests/program/share_prefix_test.cpp
++++ b/tests/program/share_prefix_test.cpp
+@@ -13,6 +13,7 @@ using basalt::core::ConversationImageKey;
+ using basalt::program::serve::select_slot_checkpoints;
+ using basalt::program::serve::share_chain_start;
+ using basalt::program::serve::share_checkpoint_due;
++using basalt::program::serve::share_source_crosses;
+ 
+ namespace {
+ int failures = 0;
+@@ -59,21 +60,45 @@ int run_share_prefix_test() {
+         const auto starts = [](const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>&) {
+             return !ids.empty() && ids[0] == 1;
+         };
+-        const ConversationCheckpoint* c = share_chain_start(chain, 0, starts);
++        const auto crosses = share_source_crosses<ConversationCheckpoint>;
++        const ConversationCheckpoint* c = share_chain_start(chain, 0, starts, crosses);
+         check(c != nullptr && (int64_t) c->ids.size() == 5000, "the longest share checkpoint wins");
+-        check(share_chain_start(chain, 5000, starts) == nullptr, "nothing past the floor");
+-        c = share_chain_start(chain, 2048, starts);
++        check(share_chain_start(chain, 5000, starts, crosses) == nullptr, "nothing past the floor");
++        c = share_chain_start(chain, 2048, starts, crosses);
+         check(c != nullptr && (int64_t) c->ids.size() == 5000, "the floor keeps the longer one");
+-        c = share_chain_start(chain, 4096, starts);
+-        check(c != nullptr && (int64_t) c->ids.size() == 5000, "a turn end in between is skipped, not a barrier");
++        c = share_chain_start(chain, 4096, starts, crosses);
++        check(c != nullptr && (int64_t) c->ids.size() == 5000, "a turn end in between is passed, not a barrier");
+         const auto no_match = [](const std::vector<int32_t>&, const std::vector<ConversationImageKey>&) {
+             return false;
+         };
+-        check(share_chain_start(chain, 0, no_match) == nullptr, "a chain that does not start the prompt gives nothing");
++        check(share_chain_start(chain, 0, no_match, crosses) == nullptr,
++              "a chain that does not start the prompt gives nothing");
++        // a read that saved no share checkpoint (no waiter was held at its part ends) still offers its part ends
+         std::vector<ConversationCheckpoint> plain;
+         plain.push_back(ck(100, ConversationCheckpoint::kRoot));
+         plain.push_back(ck(4096, ConversationCheckpoint::kTurnEnd));
+-        check(share_chain_start(plain, 0, starts) == nullptr, "root and turn ends stay local to their session");
++        c = share_chain_start(plain, 0, starts, crosses);
++        check(c != nullptr && (int64_t) c->ids.size() == 4096,
++              "root and turn ends cross too: a read without a share checkpoint offers its part ends");
++        check(share_chain_start(plain, 4096, starts, crosses) == nullptr, "nothing past the floor in a plain chain");
++        c = share_chain_start(plain, 100, starts, crosses);
++        check(c != nullptr && (int64_t) c->ids.size() == 4096, "the turn end past the root wins");
++        // a periodic stride stays local to its session
++        std::vector<ConversationCheckpoint> stride;
++        stride.push_back(ck(3000, ConversationCheckpoint::kPeriodic));
++        check(share_chain_start(stride, 0, starts, crosses) == nullptr, "a periodic stride stays local");
++        // the sources that cross, said directly
++        check(share_source_crosses(ck(1, ConversationCheckpoint::kShare)) &&
++                  share_source_crosses(ck(1, ConversationCheckpoint::kRoot)) &&
++                  share_source_crosses(ck(1, ConversationCheckpoint::kTurnEnd)) &&
++                  !share_source_crosses(ck(1, ConversationCheckpoint::kPeriodic)),
++              "share, root and turn end cross; a periodic stride does not");
++        // a kShare-only search still gives a plain chain nothing (the filter is the caller's)
++        const auto share_only = [](const ConversationCheckpoint& k) {
++            return k.source == ConversationCheckpoint::kShare;
++        };
++        check(share_chain_start(plain, 0, starts, share_only) == nullptr,
++              "a kShare-only search gives a plain chain nothing");
+     }
+     // a slot's admission keeps its share checkpoints
+     {
+-- 
+2.56.0.windows.4
+

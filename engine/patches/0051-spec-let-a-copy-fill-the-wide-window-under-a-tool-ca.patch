@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Albin <Albin0903@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 23:44:31 +0100
+Subject: [PATCH] spec: let a copy fill the wide window under a tool-call
+ grammar
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ include/basalt/spec/suffix_drafter.hpp |  7 ++++---
+ src/program/serve/session_request.cpp  |  2 +-
+ src/program/serve/slot_window.cpp      |  2 +-
+ tests/spec/suffix_drafter_test.cpp     | 11 +++++------
+ 4 files changed, 11 insertions(+), 11 deletions(-)
+
+diff --git a/include/basalt/spec/suffix_drafter.hpp b/include/basalt/spec/suffix_drafter.hpp
+index 420ae82c5..9560c594f 100644
+--- a/include/basalt/spec/suffix_drafter.hpp
++++ b/include/basalt/spec/suffix_drafter.hpp
+@@ -42,9 +42,10 @@ public:
+     static constexpr int LONG_ORDER = 8;
+ 
+     /// Only extend greedy copies. A sampled continuation tends to diverge early, leaving most of
+-    /// a wide verification unused. Keep the regular window at a short tail or under a grammar.
+-    static constexpr int lookup_rows(int neural, int lookup, int64_t room, bool greedy, bool constrained) {
+-        if (!greedy || constrained || room <= neural) return neural;
++    /// a wide verification unused. Keep the regular window at a short tail. A grammar needs no cap of its own:
++    /// Guard::refine_drafts cuts a copy at the first token it refuses, before the window runs.
++    static constexpr int lookup_rows(int neural, int lookup, int64_t room, bool greedy) {
++        if (!greedy || room <= neural) return neural;
+         return room < lookup ? (int) room : lookup;
+     }
+ 
+diff --git a/src/program/serve/session_request.cpp b/src/program/serve/session_request.cpp
+index a05e9d673..797bffe6d 100644
+--- a/src/program/serve/session_request.cpp
++++ b/src/program/serve/session_request.cpp
+@@ -56,7 +56,7 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
+     const int neural = (int) std::min<int64_t>(max_window(), room);
+     const int most = basalt::spec::SuffixDrafter::lookup_rows(neural, max_lookup_window(),
+         std::min<int64_t>(room, max_new - produced_n),
+-        req_sp.greedy || rt_.sfx->last_match() >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER, ppl != nullptr || (gguard && gguard->on()));
++        (req_sp.greedy || rt_.sfx->last_match() >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER) && ppl == nullptr);
+     if (most < 2) return;
+     if (most > neural) {
+         const int series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, most, sbuf_.data(), drafts_.data(), n_draft_);
+diff --git a/src/program/serve/slot_window.cpp b/src/program/serve/slot_window.cpp
+index 58314d20d..8be3a6b78 100644
+--- a/src/program/serve/slot_window.cpp
++++ b/src/program/serve/slot_window.cpp
+@@ -58,7 +58,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
+         // a sampled reply takes the wider rows once its last window was already far into a copy
+         const bool steady = sp.greedy || sp.temperature <= 0.0f || sl.sfx->last_match() >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER;
+         const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, lone_round ? s.max_lookup_window() : s.batch_lookup_window(),
+-            std::min<int64_t>(room, sl.max_new - sl.produced), steady, sl.guard && sl.guard->on());
++            std::min<int64_t>(room, sl.max_new - sl.produced), steady);
+         const int series = lookup > most ? series_window(*sl.sfx, (size_t) sl.produced, lookup, sl.sbuf.data(), sl.dr, sl.n_dr) : 0;
+         if (series > 0) {
+             w.T = series + 1;
+diff --git a/tests/spec/suffix_drafter_test.cpp b/tests/spec/suffix_drafter_test.cpp
+index 42560ee62..6d6ac42b4 100644
+--- a/tests/spec/suffix_drafter_test.cpp
++++ b/tests/spec/suffix_drafter_test.cpp
+@@ -486,12 +486,11 @@ void unit_tests() {
+     }
+     {   // the shortcut's own test: a long match, proposals that fill the window, a trusting policy, and no grammar
+         using S = SuffixDrafter;
+-        check(S::lookup_rows(4, 16, 100, true, false) == 16, "a lookup can fill the verifier beyond a short neural chain");
+-        check(S::lookup_rows(4, 16, 100, false, false) == 4, "sampled continuations keep the normal width");
+-        check(S::lookup_rows(4, 16, 9, true, false) == 9, "a copied tail respects the remaining output budget");
+-        check(S::lookup_rows(4, 16, 4, true, false) == 4, "a KV boundary keeps the normal width");
+-        check(S::lookup_rows(4, 16, 16, true, true) == 4, "constrained requests keep the normal width");
+-        check(S::lookup_rows(1, 1, 100, true, false) == 1, "disabled drafting stays disabled");
++        check(S::lookup_rows(4, 16, 100, true) == 16, "a lookup can fill the verifier beyond a short neural chain");
++        check(S::lookup_rows(4, 16, 100, false) == 4, "sampled continuations keep the normal width");
++        check(S::lookup_rows(4, 16, 9, true) == 9, "a copied tail respects the remaining output budget");
++        check(S::lookup_rows(4, 16, 4, true) == 4, "a KV boundary keeps the normal width");
++        check(S::lookup_rows(1, 1, 100, true) == 1, "disabled drafting stays disabled");
+         SuffixDrafter d;   // the default cap: every model without a per-token side table runs this
+         check(d.replaces_launch(16, 7, 8, true, false), "a window of 8 with 7 proposals skips the launch");
+         check(d.replaces_launch(16, 8, 9, true, false), "a window of 9 with 8 proposals also skips: the old fixed test passed here");
+-- 
+2.56.0.windows.4
+
