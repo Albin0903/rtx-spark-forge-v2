@@ -7,6 +7,7 @@
     {"title": "Reading a 16K prompt", "unit": "tokens/s", "rows": [["Qwen4-35B-A3B (Swift)", 7593, 8097], ["Muse Glimmer 1.5 30B", 3256, 3231], ["Mistral 5 Nano 95B", 4564, 5046]]},
     {"title": "Writing free text, one client", "unit": "tokens/s", "rows": [["Qwen4-35B-A3B (Swift)", 179, 182], ["Muse Glimmer 1.5 30B", 71, 71], ["Mistral 5 Nano 95B", 116, 119]]}
   ],
+  "shared_start": {"measured": "23 December 2026", "model": "Mistral 5 Nano 95B", "agents": 16, "shared_tokens": 11400, "unit": "s", "before": 40.2, "now": 3.3},
   "copy_sources": {
     "measured": "22 and 23 December 2026",
     "unit": "tokens/s",
