@@ -1,5 +1,6 @@
 import { Moon, Sun } from "lucide-react";
-import { useEffect } from "react";
+import { useLayoutEffect } from "react";
+import { flushSync } from "react-dom";
 import { REPO_URL, repoFile } from "./config";
 import { en } from "./content/en";
 import { fr } from "./content/fr";
@@ -16,7 +17,14 @@ export function App() {
   const nextLanguage = language === "fr" ? "en" : "fr";
   const nextTheme = theme === "dark" ? "light" : "dark";
 
-  useEffect(() => {
+  // The new theme sweeps across the page where the browser can, and just appears elsewhere.
+  const switchTheme = () => {
+    const apply = () => flushSync(() => setTheme(nextTheme));
+    if (document.startViewTransition) document.startViewTransition(apply);
+    else apply();
+  };
+
+  useLayoutEffect(() => {
     document.documentElement.lang = language;
     document.title = copy.title;
     document.querySelector('meta[name="description"]')!.setAttribute("content", copy.description);
@@ -32,7 +40,7 @@ export function App() {
           {(["bench", "ideas", "models", "limits", "start"] as const).map((id) => <a key={id} href={`#${id}`}>{copy.nav[id]}</a>)}
         </nav>
         <button lang={nextLanguage} onClick={() => setLanguage(nextLanguage)}>{copy.controls.other}</button>
-        <button aria-label={copy.controls[nextTheme]} title={copy.controls[nextTheme]} onClick={() => setTheme(nextTheme)}>{theme === "dark" ? <Sun /> : <Moon />}</button>
+        <button aria-label={copy.controls[nextTheme]} title={copy.controls[nextTheme]} onClick={switchTheme}>{theme === "dark" ? <Sun /> : <Moon />}</button>
         <a href={REPO_URL}>GitHub</a>
       </header>
       <main id="main" tabIndex={-1}>

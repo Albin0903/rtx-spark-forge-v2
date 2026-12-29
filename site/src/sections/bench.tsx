@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useCallback, useState, type CSSProperties } from "react";
 import { repoFile } from "../config";
 import { duels, isTie, measuredOn, models, sample, tokenEnds, type Duel, type ModelId } from "../data/figures";
-import { useClock } from "../hooks";
+import { setText, tenths, useClock, useCount } from "../hooks";
 import { Out, Replay, type Props } from "../parts";
 
 export function Bench({ copy }: Props) {
@@ -11,7 +11,8 @@ export function Bench({ copy }: Props) {
   const rows = duels(model);
   const duel = rows.find((row) => row.id === picked)!;
   const most = Math.max(duel.forge, duel.basalt);
-  const number = (value: number) => Math.round(value).toLocaleString(locale);
+  const number = useCallback((value: number) => Math.round(value).toLocaleString(locale), [locale]);
+  const figure = useCount(duel.forge, number);
   const gap = (row: Duel) => isTie(row) ? bench.tie : row.ratio.toLocaleString(locale, { style: "percent", signDisplay: "always", maximumFractionDigits: 0 });
   const date = new Date(measuredOn + "T12:00").toLocaleDateString(locale, { dateStyle: "long" });
 
@@ -29,13 +30,13 @@ export function Bench({ copy }: Props) {
         </div>
         <div className="duel">
           <div aria-live="polite">
-            <p className="figure">{number(duel.forge)}</p>
+            <p className="figure" ref={figure} aria-hidden="true" />
             <p><b>{bench.tests[duel.id]}</b>, {bench.unit}</p>
             {([["Forge", duel.forge], ["Basalt 0.11.0", duel.basalt]] as const).map(([name, value], i) => (
-              <div key={name} className="bar"><span>{name}</span><span><i className={i ? "" : "hot"} style={{ width: `${(value / most) * 100}%` }} /></span><b>{number(value)}</b></div>
+              <div key={name} className="bar"><span>{name}</span><span><i className={i ? "" : "hot"} style={{ transform: `translateX(${(value / most - 1) * 100}%)` }} /></span><b>{number(value)}</b></div>
             ))}
           </div>
-          <table aria-label={bench.pick}>
+          <table aria-label={bench.pick} style={{ "--row": rows.indexOf(duel) } as CSSProperties}>
             <thead><tr><th /><th>Basalt</th><th>Forge</th><th /></tr></thead>
             <tbody>
               {rows.map((row) => (
@@ -58,22 +59,27 @@ function Stream({ model, duel, copy }: Props & { model: ModelId; duel: Duel }) {
   const { bench, locale } = copy;
   const ends = tokenEnds(model);
   const total = ends.length - 1;
-  const { ref, time, replay } = useClock<HTMLElement>(total / Math.min(duel.forge, duel.basalt));
+  const seconds = tenths(locale);
+  const rates = [duel.forge, duel.basalt];
+  const { ref, replay } = useClock<HTMLElement>(total / Math.min(...rates), (root, time) => {
+    root.querySelectorAll<HTMLElement>(".panes > div").forEach((pane, i) => {
+      const count = Math.min(total, Math.round(time * rates[i]));
+      setText(pane.querySelector("span")!, seconds(Math.min(time, total / rates[i])) + " s");
+      setText(pane.querySelector("pre")!, sample.slice(0, ends[count]));
+      pane.querySelector("i")!.style.transform = `scaleX(${count / total})`;
+    });
+  });
   return (
     <figure className="stream" ref={ref}>
       <div className="split"><h3>{bench.stream}</h3><Replay copy={copy} onClick={replay} /></div>
       <div className="panes">
-        {([["Forge", duel.forge], ["Basalt 0.11.0", duel.basalt]] as const).map(([name, rate]) => {
-          const count = Math.min(total, Math.round(time * rate));
-          const seconds = Math.min(time, total / rate).toLocaleString(locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
-          return (
-            <div key={name}>
-              <p><b>{name}</b><span>{seconds} s</span></p>
-              <div aria-hidden="true"><pre>{sample.slice(0, ends[count])}</pre></div>
-              <i className={rate === duel.forge ? "hot" : ""} style={{ transform: `scaleX(${count / total})` }} />
-            </div>
-          );
-        })}
+        {["Forge", "Basalt 0.11.0"].map((name, i) => (
+          <div key={name}>
+            <p><b>{name}</b><span /></p>
+            <div aria-hidden="true"><pre /></div>
+            <i className={i ? "" : "hot"} />
+          </div>
+        ))}
       </div>
       <figcaption>{bench.streamNote}</figcaption>
     </figure>
