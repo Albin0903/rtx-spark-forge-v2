@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 
 /** A choice remembered in the browser. Storage may be refused: the page then just forgets. */
 export function usePreference<T extends string>(key: string, allowed: readonly T[], fallback: () => T) {
@@ -20,7 +20,7 @@ const still = matchMedia("(prefers-reduced-motion: reduce)");
 
 /**
  * Real seconds, counted while the element is in view, up to `limit`. `paint` writes them to the page itself:
- * React does not render on each frame. When motion is reduced, the end shows at once.
+ * Preact does not render on each frame. When motion is reduced, the end shows at once.
  */
 export function useClock<E extends HTMLElement>(limit: number, paint: (root: E, time: number) => void) {
   const ref = useRef<E>(null);

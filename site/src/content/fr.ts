@@ -9,7 +9,7 @@ export const fr: Copy = {
   controls: { other: "English", light: "Thème clair", dark: "Thème sombre", copy: "Copier", copied: "Copié", failed: "Sélectionnez le texte", replay: "Rejouer" },
   hero: {
     title: ["Seize agents.", "Un seul portable."],
-    lead: "Forge fait tourner Qwen4, Mistral 5 Nano et Muse Glimmer en local, sur les portables NVIDIA RTX Spark sous Windows 11 ARM64.",
+    lead: "Forge fait tourner Qwen4, Mistral 5 Nano et Muse Glimmer en local, sur les portables NVIDIA RTX Spark sous Windows 11 ARM64.",
     install: "Installer Forge",
     bench: "Voir les mesures",
   },
@@ -33,6 +33,7 @@ export const fr: Copy = {
     model: "Modèle",
     tests: { code: "Écrire du code", prose: "Écrire de la prose", four: "Écrire à 4 agents", eight: "Écrire à 8 agents", read16: "Lire 16 000 jetons", read128: "Lire 128 000 jetons" },
     unit: "jetons par seconde",
+    gap: "écart",
     tie: "égalité",
     tieNote: "Sous 5 % d’écart, les deux moteurs sont à égalité.",
     pick: "Choisir une mesure",
@@ -46,7 +47,7 @@ export const fr: Copy = {
   },
   ideas: {
     title: "D’où vient la vitesse",
-    copy: { title: "Recopier au lieu de réécrire", body: "Quand un agent modifie un fichier qu’il vient de lire, l’essentiel de la réponse existe déjà. Forge propose jusqu’à 64 jetons d’un coup et le modèle les vérifie en un seul passage.", chart: "Réécrire un fichier lu par un outil, en jetons par seconde", before: "sans copie propre", now: "avec" },
+    copy: { title: "Recopier au lieu de réécrire", body: "Quand un agent modifie un fichier qu’il vient de lire, l’essentiel de la réponse existe déjà. Forge propose jusqu’à 64 jetons d’un coup et le modèle les vérifie en un seul passage.", chart: "Réécrire un fichier lu par un outil, en jetons par seconde", before: "version précédente", now: "cette version" },
     items: [
       { title: "Lire le début une seule fois", body: "Des agents lancés ensemble partagent souvent les mêmes règles et les mêmes fichiers. Le premier les lit, les autres recopient sa mémoire." },
       { title: "Lire pendant que les autres écrivent", body: "Les longs textes passent par tranches entre les jetons des autres agents, qui continuent d’avancer." },
@@ -55,7 +56,7 @@ export const fr: Copy = {
     more: "Tout le fonctionnement, essais écartés compris",
   },
   project: {
-    text: ["Mistral 5 Nano a écrit ", "l’API d’une boutique en 4 min 19", ", avec huit agents en parallèle. ", "Les 34 tests", " qu’il n’avait jamais vus ", "passent tous", "."],
+    text: ["Mistral 5 Nano a écrit ", "l’API d’une boutique en 4 min 19", ", avec huit agents en parallèle. ", "Les 34 tests", " qu’il n’avait jamais vus ", "passent tous", "."],
     note: "Troisième version du protocole, un seul passage. Un modèle plus gros avait écrit le contrat et les 12 tâches.",
     link: "Lire le code, le plan et les tests",
   },

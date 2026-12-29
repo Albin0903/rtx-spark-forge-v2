@@ -1,12 +1,14 @@
-import { ArrowUpRight, Check, Copy as CopyIcon, RotateCcw } from "lucide-react";
-import { useState } from "react";
+import { ArrowUpRight, Check, Copy as CopyIcon, RotateCcw } from "lucide-preact";
+import { useState } from "preact/hooks";
 import type { Copy } from "./content/en";
 
 export interface Props { copy: Copy }
 
-export const Out = ({ href, children }: { href: string; children: string }) => (
-  <a className="out" href={href}>{children}<ArrowUpRight aria-hidden="true" /></a>
-);
+/** The arrow is glued to the last word, so it never wraps alone. */
+export function Out({ href, children }: { href: string; children: string }) {
+  const last = children.lastIndexOf(" ") + 1;
+  return <a className="out" href={href}>{children.slice(0, last)}<span>{children.slice(last)}<ArrowUpRight aria-hidden="true" /></span></a>;
+}
 
 /** A headline on two lines, the second one pushed to the right. */
 export const Stagger = ({ lines }: { lines: string[] }) => (
@@ -32,7 +34,7 @@ export function Code({ label, text, copy }: Props & { label: string; text: strin
           <span aria-live="polite">{copy.controls[state]}</span>
         </button>
       </div>
-      <pre tabIndex={0} aria-label={label}>{text}</pre>
+      <pre tabIndex={0} role="group" aria-label={label}>{text}</pre>
     </div>
   );
 }

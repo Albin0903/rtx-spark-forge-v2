@@ -7,7 +7,7 @@ export const en = {
   controls: { other: "Français", light: "Light theme", dark: "Dark theme", copy: "Copy", copied: "Copied", failed: "Select the text", replay: "Replay" },
   hero: {
     title: ["Sixteen agents.", "One laptop."],
-    lead: "Forge runs Qwen4, Mistral 5 Nano and Muse Glimmer locally, on NVIDIA RTX Spark laptops under Windows 11 ARM64.",
+    lead: "Forge runs Qwen4, Mistral 5 Nano and Muse Glimmer locally, on NVIDIA RTX Spark laptops under Windows 11 ARM64.",
     install: "Install Forge",
     bench: "See the benchmarks",
   },
@@ -31,6 +31,7 @@ export const en = {
     model: "Model",
     tests: { code: "Write code", prose: "Write prose", four: "Write with 4 agents", eight: "Write with 8 agents", read16: "Read 16,000 tokens", read128: "Read 128,000 tokens" },
     unit: "tokens per second",
+    gap: "gap",
     tie: "tie",
     tieNote: "Under 5 % apart, the two engines are tied.",
     pick: "Pick a measurement",
@@ -44,7 +45,7 @@ export const en = {
   },
   ideas: {
     title: "Where the speed comes from",
-    copy: { title: "Copy instead of rewriting", body: "When an agent edits a file it has just read, most of the answer already exists. Forge proposes up to 64 tokens at once and the model checks them in a single pass.", chart: "Rewriting a file read through a tool, tokens per second", before: "without clean copies", now: "with" },
+    copy: { title: "Copy instead of rewriting", body: "When an agent edits a file it has just read, most of the answer already exists. Forge proposes up to 64 tokens at once and the model checks them in a single pass.", chart: "Rewriting a file read through a tool, tokens per second", before: "previous version", now: "this version" },
     items: [
       { title: "Read the beginning once", body: "Agents started together often share the same rules and files. The first one reads them, the others copy its memory." },
       { title: "Read while the others write", body: "Long prompts go through in slices between the other agents' tokens, so those agents keep moving." },
@@ -54,7 +55,7 @@ export const en = {
   },
   project: {
     // Every other piece is the emphasised one.
-    text: ["Mistral 5 Nano wrote ", "a shop's API in 4 min 19", ", with eight agents in parallel. ", "All 34 tests", " it had never seen ", "pass", "."],
+    text: ["Mistral 5 Nano wrote ", "a shop's API in 4 min 19", ", with eight agents in parallel. ", "All 34 tests", " it had never seen ", "pass", "."],
     note: "Third version of the protocol, a single run. A larger model had written the contract and the 12 tasks.",
     link: "Read the code, the plan and the tests",
   },

@@ -1,6 +1,6 @@
-import { Moon, Sun } from "lucide-react";
-import { useLayoutEffect } from "react";
-import { flushSync } from "react-dom";
+import { Moon, Sun } from "lucide-preact";
+import { flushSync } from "preact/compat";
+import { useLayoutEffect } from "preact/hooks";
 import { REPO_URL, repoFile } from "./config";
 import { en } from "./content/en";
 import { fr } from "./content/fr";

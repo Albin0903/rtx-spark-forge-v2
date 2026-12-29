@@ -1,4 +1,4 @@
-import { useCallback, useState, type CSSProperties } from "react";
+import { useCallback, useState } from "preact/hooks";
 import { repoFile } from "../config";
 import { duels, isTie, measuredOn, models, sample, tokenEnds, type Duel, type ModelId } from "../data/figures";
 import { setText, tenths, useClock, useCount } from "../hooks";
@@ -36,8 +36,8 @@ export function Bench({ copy }: Props) {
               <div key={name} className="bar"><span>{name}</span><span><i className={i ? "" : "hot"} style={{ transform: `translateX(${(value / most - 1) * 100}%)` }} /></span><b>{number(value)}</b></div>
             ))}
           </div>
-          <table aria-label={bench.pick} style={{ "--row": rows.indexOf(duel) } as CSSProperties}>
-            <thead><tr><th /><th>Basalt</th><th>Forge</th><th /></tr></thead>
+          <div className="pick" style={{ "--row": rows.indexOf(duel) }}><table aria-label={bench.pick}>
+            <thead><tr><th>{bench.unit}</th><th>Basalt</th><th>Forge</th><th>{bench.gap}</th></tr></thead>
             <tbody>
               {rows.map((row) => (
                 <tr key={row.id} data-on={row.id === picked} onClick={() => setPicked(row.id)}>
@@ -46,7 +46,7 @@ export function Bench({ copy }: Props) {
                 </tr>
               ))}
             </tbody>
-          </table>
+          </table></div>
         </div>
         <Stream key={model} model={model} duel={rows[0]} copy={copy} />
         <div className="notes"><p>{bench.tieNote} {bench.notes[model]}</p><Out href={repoFile("docs/comparison.json")}>{bench.full}</Out></div>

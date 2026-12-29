@@ -1,4 +1,3 @@
-import type { CSSProperties } from "react";
 import { sharedStart } from "../data/figures";
 import { setText, tenths, useClock } from "../hooks";
 import { Replay, type Props } from "../parts";
@@ -40,7 +39,7 @@ function Race({ copy }: Props) {
         {[race.now, race.before].map((name) => (
           <div key={name} className="lane">
             <p><span>{name}</span><strong><b /><small> s</small></strong></p>
-            <div className="bars">{Array.from({ length: agents }, (_, i) => <i key={i} style={{ "--i": i } as CSSProperties} />)}</div>
+            <div className="bars">{Array.from({ length: agents }, (_, i) => <i key={i} style={{ "--i": i }} />)}</div>
           </div>
         ))}
       </div>
