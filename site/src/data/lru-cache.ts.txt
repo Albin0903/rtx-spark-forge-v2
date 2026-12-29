@@ -1,0 +1,78 @@
+export class LruCache<K, V> {
+  private entries = new Map<K, V>()
+
+  constructor(
+    readonly capacity: number,
+    private onEvict?: (key: K, value: V) => void,
+  ) {
+    if (!Number.isInteger(capacity) || capacity < 1) {
+      throw new RangeError("Invalid cache size")
+    }
+  }
+
+  get size(): number {
+    return this.entries.size
+  }
+
+  has(key: K): boolean {
+    return this.entries.has(key)
+  }
+
+  get(key: K): V | undefined {
+    if (!this.entries.has(key)) return undefined
+
+    const value = this.entries.get(key)!
+    this.entries.delete(key)
+    this.entries.set(key, value)
+    return value
+  }
+
+  set(key: K, value: V): this {
+    this.entries.delete(key)
+    this.entries.set(key, value)
+
+    if (this.size > this.capacity) {
+      const oldest = this.entries.keys().next().value!
+      const removed = this.entries.get(oldest)!
+      this.entries.delete(oldest)
+      this.onEvict?.(oldest, removed)
+    }
+
+    return this
+  }
+
+  delete(key: K): boolean {
+    return this.entries.delete(key)
+  }
+
+  clear(): void {
+    this.entries.clear()
+  }
+}
+
+function testEviction() {
+  const removed: string[] = []
+  const cache = new LruCache<string, number>(
+    2, key => removed.push(key),
+  )
+
+  cache.set("a", 1).set("b", 2)
+  console.assert(cache.get("a") === 1)
+
+  // Reading "a" makes "b" the oldest entry.
+  cache.set("c", 3)
+  console.assert(cache.size === 2)
+  console.assert(!cache.has("b"))
+  console.assert(removed.join() === "b")
+
+  cache.set("a", 4)
+  console.assert(cache.get("a") === 4)
+  console.assert(removed.length === 1)
+  console.assert(cache.delete("c"))
+  console.assert(cache.size === 1)
+
+  cache.clear()
+  console.assert(cache.size === 0)
+}
+
+testEviction()

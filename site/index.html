@@ -1,15 +1,14 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="description" content="A local LLM server for NVIDIA RTX Spark laptops (N1X) under Windows 11 ARM64." />
-    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>RTX Spark Forge</title>
+    <meta name="description" content="A local model server for coding agents on NVIDIA RTX Spark laptops (N1X), Windows 11 ARM64." />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
     <script>
-      try {
-        if (localStorage.getItem("forge-theme") === "light") document.documentElement.classList.remove("dark");
-      } catch {}
+      // Before the first paint, so a stored dark theme does not flash.
+      try { document.documentElement.classList.toggle("dark", localStorage.getItem("forge-theme") === "dark"); } catch {}
     </script>
   </head>
   <body>

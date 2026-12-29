@@ -1,54 +1,57 @@
+import { Moon, Sun } from "lucide-react";
 import { useEffect } from "react";
-import { Header, type Language, type Theme } from "@/components/layout/header";
-import { Agents } from "@/components/sections/agents";
-import { Benchmarks } from "@/components/sections/benchmarks";
-import { Credits } from "@/components/sections/credits";
-import { Hero } from "@/components/sections/hero";
-import { HowItWorks } from "@/components/sections/how-it-works";
-import { Limits } from "@/components/sections/limits";
-import { Models } from "@/components/sections/models";
-import { Quickstart } from "@/components/sections/quickstart";
-import { Why } from "@/components/sections/why";
-import { en } from "@/content/en";
-import { fr } from "@/content/fr";
-import { usePreference } from "@/hooks/use-preference";
-
-const CONTENT = { en, fr };
+import { REPO_URL, repoFile } from "./config";
+import { en } from "./content/en";
+import { fr } from "./content/fr";
+import { usePreference } from "./hooks";
+import { Out } from "./parts";
+import { Bench } from "./sections/bench";
+import { Hero } from "./sections/hero";
+import { Agents, Ideas, Limits, Models, Project, Start } from "./sections/rest";
 
 export function App() {
-  const [language, setLanguage] = usePreference<Language>("forge-language", ["en", "fr"], () =>
-    navigator.language.toLowerCase().startsWith("fr") ? "fr" : "en",
-  );
-  // index.html applies a stored light theme before the first paint.
-  const [theme, setTheme] = usePreference<Theme>("forge-theme", ["dark", "light"], () => "dark");
-  const copy = CONTENT[language];
+  const [language, setLanguage] = usePreference("forge-language", ["en", "fr"], () => (navigator.language.startsWith("fr") ? "fr" : "en"));
+  const [theme, setTheme] = usePreference("forge-theme", ["light", "dark"], () => "light");
+  const copy = language === "fr" ? fr : en;
+  const nextLanguage = language === "fr" ? "en" : "fr";
+  const nextTheme = theme === "dark" ? "light" : "dark";
 
   useEffect(() => {
     document.documentElement.lang = language;
-  }, [language]);
-
-  useEffect(() => {
+    document.title = copy.title;
+    document.querySelector('meta[name="description"]')!.setAttribute("content", copy.description);
     document.documentElement.classList.toggle("dark", theme === "dark");
-  }, [theme]);
+  }, [language, theme, copy]);
 
   return (
     <>
-      <a href="#main" className="sr-only z-20 bg-primary p-2 text-primary-foreground focus:not-sr-only focus:absolute">
-        {copy.skip}
-      </a>
-      <div id="top" />
-      <Header copy={copy} onLanguage={setLanguage} theme={theme} onTheme={setTheme} />
-      <main id="main">
+      <a className="skip" href="#main">{copy.skip}</a>
+      <header className="wrap">
+        <a className="brand" href="#"><img src="./favicon.svg" alt="" />Forge</a>
+        <nav aria-label={copy.nav.label}>
+          {(["bench", "ideas", "models", "limits", "start"] as const).map((id) => <a key={id} href={`#${id}`}>{copy.nav[id]}</a>)}
+        </nav>
+        <button lang={nextLanguage} onClick={() => setLanguage(nextLanguage)}>{copy.controls.other}</button>
+        <button aria-label={copy.controls[nextTheme]} title={copy.controls[nextTheme]} onClick={() => setTheme(nextTheme)}>{theme === "dark" ? <Sun /> : <Moon />}</button>
+        <a href={REPO_URL}>GitHub</a>
+      </header>
+      <main id="main" tabIndex={-1}>
         <Hero copy={copy} />
-        <Why copy={copy} />
-        <Benchmarks copy={copy} />
-        <HowItWorks copy={copy} />
-        <Limits copy={copy} />
-        <Models copy={copy} />
-        <Quickstart copy={copy} />
         <Agents copy={copy} />
-        <Credits copy={copy} />
+        <Bench copy={copy} />
+        <Ideas copy={copy} />
+        <Project copy={copy} />
+        <Models copy={copy} />
+        <Limits copy={copy} />
+        <Start copy={copy} />
       </main>
+      <footer className="ink">
+        <div className="wrap">
+          <p>{copy.footer.engine}</p>
+          <p>{copy.footer.licence}</p>
+          <p><Out href="https://github.com/jesdga95/basalt">Basalt</Out><Out href={repoFile("THIRD_PARTY_NOTICES.md")}>{copy.footer.notices}</Out></p>
+        </div>
+      </footer>
     </>
   );
 }
